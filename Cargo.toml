@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+# 4-crate DAG: L0 eval-core -> L1 eval-sim -> L2 eval-drivers -> L3 eval-cli.
+members = [
+    "crates/eval-core",
+    "crates/eval-sim",
+    "crates/eval-drivers",
+    "crates/eval-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+
+[workspace.dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+eval-core = { path = "crates/eval-core" }
+eval-drivers = { path = "crates/eval-drivers" }
+eval-sim = { path = "crates/eval-sim" }
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yml = "0.0.12"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "warn"

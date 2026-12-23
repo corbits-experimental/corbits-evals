@@ -1,0 +1,31 @@
+[package]
+name = "eval-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ceval"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+eval-core.workspace = true
+eval-drivers.workspace = true
+eval-sim.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yml.workspace = true
+squelch = { version = "0.3", features = ["style"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

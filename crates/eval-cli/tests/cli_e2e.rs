@@ -1,0 +1,1477 @@
+//! Offline end-to-end tests exercising the compiled `ceval` CLI binary across
+//! `emulate`, `mcp`, `fork`, `report`, `score`, `bench`, `mirror`, and `import-harbor`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use eval_core::keys::{CaseId, RunId, SetupHash, StepSeq, sha256_bytes};
+use eval_core::protocol::{
+    InferenceContentPart, InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole,
+    InferenceUsage, LogEntry, LogEvent, LogStore, ModelOutcome, RunFinishStatus, StopReason,
+    ToolSpec,
+};
+use eval_drivers::store::FsLogStore;
+use eval_sim::config::DEFAULT_ADMIN_TOKEN;
+use serde_json::Value;
+use tempfile::TempDir;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ceval");
+
+fn scrubbed_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env("GH_CONFIG_DIR", "/nonexistent")
+        .env("GH_TOKEN", "")
+        .env("GITHUB_TOKEN", "")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_SSH_COMMAND", "false");
+    cmd
+}
+
+fn run_git_sync(dir: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .current_dir(dir)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn sample_request() -> InferenceRequest {
+    InferenceRequest {
+        model: "gemini-2.5-pro".to_owned(),
+        system: Some("Initial review prompt.".to_owned()),
+        messages: vec![InferenceMessage {
+            role: InferenceRole::User,
+            content: vec![InferenceContentPart::Text {
+                text: "Review PR #10".to_owned(),
+            }],
+        }],
+        tools: vec![
+            ToolSpec {
+                name: "legacy_tool".to_owned(),
+                description: "Legacy reader".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+            ToolSpec {
+                name: "read_file".to_owned(),
+                description: "File reader".to_owned(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+        ],
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        max_tokens: Some(512),
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn sample_response(
+    content: Vec<InferenceContentPart>,
+    stop_reason: StopReason,
+) -> InferenceResponse {
+    InferenceResponse {
+        model: "gemini-2.5-pro".to_owned(),
+        message: InferenceMessage {
+            role: InferenceRole::Assistant,
+            content,
+        },
+        stop_reason,
+        usage: InferenceUsage {
+            input_tokens: 100,
+            output_tokens: 30,
+            cached_input_tokens: 40,
+        },
+        latency_ms: 150,
+        cost_micros: 200,
+    }
+}
+
+fn seed_base_run(store_dir: &Path, run_id: &str) -> TestResult {
+    let mut store = FsLogStore::open(store_dir)?;
+    let id = RunId::new(run_id)?;
+    let req = sample_request();
+    let tool_resp = sample_response(
+        vec![InferenceContentPart::ToolCall {
+            id: "tc-1".to_owned(),
+            name: "legacy_tool".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        }],
+        StopReason::ToolUse,
+    );
+    let final_resp = sample_response(
+        vec![InferenceContentPart::Text {
+            text: "Found issue in src/lib.rs".to_owned(),
+        }],
+        StopReason::EndTurn,
+    );
+    let events = vec![
+        LogEvent::RunStarted {
+            run_id: id.clone(),
+            case_id: CaseId::new("triage/pr-10")?,
+            setup_hash: SetupHash::new(sha256_bytes(b"setup-v1")),
+            director_hash: sha256_bytes(b"director-v1"),
+            parent_run: None,
+            fork_after_step: None,
+            fork_mode: None,
+            prefix_rewritten: false,
+            projected_prefix_end_seq: None,
+            overrides: Vec::new(),
+        },
+        LogEvent::ModelCalled {
+            call_id: "m-1".to_owned(),
+            request: req.clone(),
+        },
+        LogEvent::ModelReplied {
+            call_id: "m-1".to_owned(),
+            outcome: ModelOutcome::Ok {
+                response: tool_resp,
+            },
+        },
+        LogEvent::ToolCalled {
+            call_id: "tc-1".to_owned(),
+            tool_name: "legacy_tool".to_owned(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        },
+        LogEvent::ToolReplied {
+            call_id: "tc-1".to_owned(),
+            tool_name: "legacy_tool".to_owned(),
+            output: serde_json::json!({ "ok": true }),
+            is_error: false,
+        },
+        LogEvent::ModelCalled {
+            call_id: "m-2".to_owned(),
+            request: req,
+        },
+        LogEvent::ModelReplied {
+            call_id: "m-2".to_owned(),
+            outcome: ModelOutcome::Ok {
+                response: final_resp,
+            },
+        },
+        LogEvent::CheckEvaluated {
+            check_name: "verdict".to_owned(),
+            passed: true,
+            score: Some(1.0),
+            detail: "request_changes".to_owned(),
+        },
+        LogEvent::RunFinished {
+            status: RunFinishStatus::Completed,
+            final_world_hash: Some(sha256_bytes(b"world-base")),
+            summary: "request_changes".to_owned(),
+        },
+    ];
+    for (idx, event) in events.into_iter().enumerate() {
+        store.append(
+            &id,
+            LogEntry {
+                seq: StepSeq::new(u64::try_from(idx)?),
+                event,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn create_harbor_task(dir: &Path, id: &str, name: &str, script: &str) -> TestResult {
+    fs::create_dir_all(dir.join("tests"))?;
+    fs::write(
+        dir.join("task.toml"),
+        format!(
+            "schema_version = \"1.4\"\n[task]\nid = \"{id}\"\nname = \"{name}\"\n[verifier]\ntimeout_sec = 20\n"
+        ),
+    )?;
+    fs::write(dir.join("instruction.md"), format!("# {name}\n"))?;
+    fs::write(dir.join("tests/test.sh"), script)?;
+    Ok(())
+}
+
+#[test]
+fn cli_fork_projected_remove_lineage_repeats_and_report_html() -> TestResult {
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    seed_base_run(&store_dir, "base-run")?;
+
+    let fork_out = scrubbed_cmd()
+        .args([
+            "fork",
+            "--store",
+            store_dir.to_str().ok_or("bad store path")?,
+            "--run",
+            "base-run",
+            "--step",
+            "4",
+            "--mode",
+            "projected",
+            "--provider",
+            "replay",
+            "--remove-tool",
+            "legacy_tool",
+            "--system-prompt",
+            "Updated stricter prompt.",
+            "--repeats",
+            "2",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        fork_out.status.success(),
+        "fork failed: {}",
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&fork_out.stdout)?;
+    assert_eq!(parsed.get("prefix_verified"), Some(&Value::Bool(true)));
+    assert_eq!(parsed.get("prefix_rewritten"), Some(&Value::Bool(true)));
+    assert_eq!(parsed.get("fork_after_step"), Some(&Value::from(4)));
+    assert_eq!(
+        parsed.get("projected_prefix_end_seq"),
+        Some(&Value::from(2))
+    );
+    assert_eq!(
+        parsed
+            .get("repeat_outcomes")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        parsed
+            .get("blob_hashes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    );
+    assert!(store_dir.join("runs/base-run-fork-s4.jsonl").is_file());
+    assert!(store_dir.join("runs/base-run-fork-s4-r2.jsonl").is_file());
+
+    let ops = parsed
+        .pointer("/diff/suffix/operations")
+        .and_then(Value::as_array)
+        .ok_or("missing suffix operations")?;
+    assert!(ops.len() >= 2);
+    assert_eq!(
+        parsed.pointer("/diff/suffix/first_divergence"),
+        Some(&Value::from(0))
+    );
+    assert_eq!(
+        parsed
+            .pointer("/diff/fork_lineage/parent_run")
+            .and_then(Value::as_str),
+        Some("base-run")
+    );
+
+    let renamed_fork = dir.path().join("arbitrary-stem-name.jsonl");
+    fs::copy(store_dir.join("runs/base-run-fork-s4.jsonl"), &renamed_fork)?;
+    let html_path = dir.path().join("waterfall.html");
+    let report_out = scrubbed_cmd()
+        .args([
+            "report",
+            "--base",
+            store_dir
+                .join("runs/base-run.jsonl")
+                .to_str()
+                .ok_or("bad base path")?,
+            "--fork",
+            renamed_fork.to_str().ok_or("bad fork path")?,
+            "--out",
+            html_path.to_str().ok_or("bad out path")?,
+        ])
+        .output()?;
+    assert!(
+        report_out.status.success(),
+        "report failed: {}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let html = fs::read_to_string(&html_path)?;
+    assert!(html.contains("base-run-fork-s4"));
+    assert!(!html.contains("arbitrary-stem-name"));
+    assert!(html.contains("rewritten=true"));
+    assert!(html.contains("mode: projected"));
+    Ok(())
+}
+
+fn write_mcp_probe_requests(
+    stdin: &mut impl Write,
+    outside_task: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let lines = [
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#.to_owned(),
+        r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eval_fork_plan","arguments":{"parent_run":"base-run","fork_after_step":"not-int"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"eval_list_runs","arguments":{"store":"/tmp/should-not-create"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"eval_list_runs","arguments":{}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"eval_diff_runs","arguments":{"base_run":"base-run","fork_run":"base-run"}}}"#.to_owned(),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "eval_import_harbor",
+                "arguments": { "task_dir": outside_task.to_str().ok_or("bad path")? }
+            }
+        })
+        .to_string(),
+        "a".repeat(4 * 1024 * 1024 + 64),
+        r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#.to_owned(),
+    ];
+    for line in lines {
+        writeln!(stdin, "{line}")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_mcp_jsonrpc_bounds_null_id_error_codes_and_confinement() -> TestResult {
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    seed_base_run(&store_dir, "base-run")?;
+    let harbor_root = dir.path().join("harbor-root");
+    create_harbor_task(
+        &harbor_root.join("ok"),
+        "harbor/mcp-ok",
+        "OK",
+        "#!/bin/sh\n",
+    )?;
+    let outside_task = dir.path().join("outside-task");
+    create_harbor_task(&outside_task, "harbor/outside", "Out", "#!/bin/sh\n")?;
+
+    let mut child = scrubbed_cmd()
+        .args([
+            "mcp",
+            "--store",
+            store_dir.to_str().ok_or("bad store")?,
+            "--root",
+            harbor_root.to_str().ok_or("bad root")?,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        write_mcp_probe_requests(&mut stdin, &outside_task)?;
+    }
+
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let lines: Vec<Value> = BufReader::new(output.stdout.as_slice())
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(&l))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines.first().and_then(|v| v.get("id")), Some(&Value::Null));
+    for (idx, expected_code) in [
+        (1, -32600),
+        (2, -32602),
+        (3, -32602),
+        (4, -32602),
+        (7, -32602),
+        (8, -32600),
+    ] {
+        assert_eq!(
+            lines.get(idx).and_then(|v| v.pointer("/error/code")),
+            Some(&Value::from(expected_code))
+        );
+    }
+    assert_eq!(
+        lines
+            .get(5)
+            .and_then(|v| v.pointer("/result/structuredContent/count")),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        lines.get(6).and_then(|v| v.pointer("/result/isError")),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        lines.get(9).and_then(|v| v.get("id")),
+        Some(&Value::from(9))
+    );
+
+    let missing_store = dir.path().join("never-created-store");
+    let mut ro_child = scrubbed_cmd()
+        .args(["mcp", "--store", missing_store.to_str().ok_or("bad path")?])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = ro_child.stdin.take() {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"eval_list_runs","arguments":{{}}}}}}"#
+        )?;
+    }
+    let _ = ro_child.wait_with_output()?;
+    assert!(!missing_store.exists());
+    Ok(())
+}
+
+#[test]
+fn cli_score_and_bench_guards() -> TestResult {
+    let dir = TempDir::new()?;
+    let martian_dir = dir.path().join("martian");
+    fs::create_dir_all(&martian_dir)?;
+    fs::write(
+        martian_dir.join("evaluations.json"),
+        r#"{
+          "https://example.invalid/pr/1": {
+            "demo-tool": {
+              "skipped": false,
+              "true_positives": [{"golden_comment": "g1", "matched_candidate": "c1"}],
+              "false_positives": [],
+              "false_negatives": [],
+              "errors": [],
+              "total_candidates": 2,
+              "total_golden": 1,
+              "tp": 1,
+              "fp": 1,
+              "fn": 0,
+              "errors_count": 0,
+              "precision": 0.5,
+              "recall": 1.0,
+              "tool": "demo-tool",
+              "repo_name": "acme/api",
+              "pr_url": "https://example.invalid/pr/1"
+            }
+          }
+        }"#,
+    )?;
+    fs::write(
+        martian_dir.join("candidates.json"),
+        r#"{"https://example.invalid/pr/1":{"demo-tool":["c1","c1-dup"]}}"#,
+    )?;
+    fs::write(
+        martian_dir.join("dedup_groups.json"),
+        r#"{"https://example.invalid/pr/1":{"demo-tool":[[0,1]]}}"#,
+    )?;
+    let score_out = scrubbed_cmd()
+        .args([
+            "score",
+            martian_dir
+                .join("evaluations.json")
+                .to_str()
+                .ok_or("bad path")?,
+            "--tool",
+            "demo-tool",
+            "--json",
+        ])
+        .output()?;
+    assert!(score_out.status.success());
+    let scored: Value = serde_json::from_slice(&score_out.stdout)?;
+    assert_eq!(scored.pointer("/0/tp"), Some(&Value::from(1)));
+    assert_eq!(scored.pointer("/0/fp"), Some(&Value::from(0)));
+
+    let bench_file = dir.path().join("bench.json");
+    fs::write(
+        &bench_file,
+        r#"{"clusters":[{"cluster_id":"repo-a","trials":[{"status":"completed","passed":true},{"status":"rate_limited","passed":false}]}]}"#,
+    )?;
+    assert!(
+        !scrubbed_cmd()
+            .args(["bench", bench_file.to_str().ok_or("bad path")?])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        !scrubbed_cmd()
+            .args([
+                "bench",
+                bench_file.to_str().ok_or("bad path")?,
+                "--allow-incomplete",
+                "--max-drop",
+                "1.5",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+    let bench_ok = scrubbed_cmd()
+        .args([
+            "bench",
+            bench_file.to_str().ok_or("bad path")?,
+            "--allow-incomplete",
+            "--k",
+            "2",
+            "--json",
+        ])
+        .output()?;
+    assert!(bench_ok.status.success());
+    let bench_json: Value = serde_json::from_slice(&bench_ok.stdout)?;
+    assert_eq!(bench_json.get("mean_pass_at_k"), Some(&Value::Null));
+    assert_eq!(bench_json.get("mean_pass_pow_k"), Some(&Value::Null));
+    assert_eq!(bench_json.get("clustered_stats"), Some(&Value::Null));
+    Ok(())
+}
+
+#[test]
+fn cli_mirror_and_harbor_scrubbed_secrets() -> TestResult {
+    let dir = TempDir::new()?;
+    let seed_file = dir.path().join("emulate.yaml");
+    fs::write(
+        &seed_file,
+        "github:\n  repositories:\n    - owner: acme\n      name: api\n  issues:\n    - repo: acme/api\n      number: 42\n      title: Bug\n      body: cc @alice\n",
+    )?;
+    let mirror_dry = scrubbed_cmd()
+        .args([
+            "mirror",
+            seed_file.to_str().ok_or("bad path")?,
+            "--dry-run",
+            "--json",
+        ])
+        .output()?;
+    assert!(mirror_dry.status.success());
+    let mirror_json: Value = serde_json::from_slice(&mirror_dry.stdout)?;
+    assert_eq!(mirror_json.get("dry_run"), Some(&Value::Bool(true)));
+    assert_eq!(
+        mirror_json.get("total_mentions_neutralized"),
+        Some(&Value::from(1))
+    );
+    assert!(
+        !scrubbed_cmd()
+            .args([
+                "mirror",
+                seed_file.to_str().ok_or("bad path")?,
+                "--apply",
+                "--org",
+                "sandbox-org",
+            ])
+            .output()?
+            .status
+            .success()
+    );
+
+    let harbor_dir = dir.path().join("harbor-sec");
+    create_harbor_task(
+        &harbor_dir,
+        "harbor/scrub-check",
+        "Scrub Check",
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n \"${OPENAI_API_KEY:-}\" || -n \"${SUPER_SECRET_TOKEN:-}\" ]]; then\n  echo '0.0' > /logs/verifier/reward.txt\n  exit 1\nfi\necho '1.0' > /logs/verifier/reward.txt\n",
+    )?;
+    let harbor_out = scrubbed_cmd()
+        .env("OPENAI_API_KEY", "sk-secret-must-not-leak")
+        .env("SUPER_SECRET_TOKEN", "tok-must-not-leak")
+        .args([
+            "import-harbor",
+            harbor_dir.to_str().ok_or("bad path")?,
+            "--run",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        harbor_out.status.success(),
+        "import-harbor failed: {}",
+        String::from_utf8_lossy(&harbor_out.stderr)
+    );
+    let harbor_json: Value = serde_json::from_slice(&harbor_out.stdout)?;
+    assert_eq!(
+        harbor_json.pointer("/verification/passed"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        harbor_json.pointer("/verification/reward"),
+        Some(&Value::from(1.0))
+    );
+    Ok(())
+}
+
+fn prepare_two_commit_repo(repo: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
+    fs::create_dir_all(repo)?;
+    run_git_sync(repo, &["init", "-b", "main"])?;
+    run_git_sync(repo, &["config", "user.email", "eval@example.invalid"])?;
+    run_git_sync(repo, &["config", "user.name", "Eval"])?;
+    fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n")?;
+    run_git_sync(repo, &["add", "lib.rs"])?;
+    run_git_sync(repo, &["commit", "-m", "base"])?;
+    let base_sha = run_git_sync(repo, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 2 }\n")?;
+    run_git_sync(repo, &["add", "lib.rs"])?;
+    run_git_sync(repo, &["commit", "-m", "head"])?;
+    let head_sha = run_git_sync(repo, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+    Ok((base_sha, head_sha))
+}
+
+#[tokio::test]
+async fn cli_emulate_loopback_guard_real_git_diff_cutoff_and_reset() -> TestResult {
+    let refused = scrubbed_cmd()
+        .args(["emulate", "--host", "0.0.0.0", "--port", "0"])
+        .output()?;
+    assert!(!refused.status.success());
+
+    let dir = TempDir::new()?;
+    let repo = dir.path().join("repo");
+    let (base_sha, head_sha) = prepare_two_commit_repo(&repo)?;
+
+    let seed_file = dir.path().join("seed.yaml");
+    fs::write(
+        &seed_file,
+        "github:\n  repositories:\n    - owner: acme\n      name: demo\n  issues:\n    - repo: acme/demo\n      number: 2\n      title: Future issue\n      state: open\n      created_at: \"2026-05-01T00:00:00Z\"\n  pulls:\n    - repo: acme/demo\n      number: 1\n      title: Real diff PR\n      head: feat\n      base: main\n      created_at: \"2026-01-01T00:00:00Z\"\n",
+    )?;
+
+    let mut child = scrubbed_cmd()
+        .args([
+            "emulate",
+            "--port",
+            "0",
+            "--seed",
+            seed_file.to_str().ok_or("bad seed")?,
+            "--repo-dir",
+            repo.to_str().ok_or("bad repo")?,
+            "--base",
+            &base_sha,
+            "--head",
+            &head_sha,
+            "--cutoff",
+            "2026-02-01T00:00:00Z",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut banner_line = String::new();
+    reader.read_line(&mut banner_line)?;
+    let banner: Value = serde_json::from_str(banner_line.trim())?;
+    let url = banner
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("missing emulate url in banner")?
+        .to_owned();
+    let port = u16::try_from(
+        banner
+            .get("port")
+            .and_then(Value::as_u64)
+            .ok_or("missing port")?,
+    )?;
+
+    if let Err(err) = TcpStream::connect(("127.0.0.1", port))
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        if std::env::var("CORBITS_EVAL_REQUIRE_LOOPBACK").is_ok_and(|v| v == "1") {
+            return Err(format!(
+                "CORBITS_EVAL_REQUIRE_LOOPBACK=1 set, but loopback connect to 127.0.0.1:{port} failed: {err}"
+            )
+            .into());
+        }
+        return Ok(());
+    }
+
+    let client = reqwest::Client::new();
+    let files: Value = client
+        .get(format!("{url}/repos/acme/demo/pulls/1/files"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        files.pointer("/0/filename").and_then(Value::as_str),
+        Some("lib.rs")
+    );
+    assert!(
+        files
+            .pointer("/0/patch")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.contains("+pub fn v() -> u32 { 2 }"))
+    );
+
+    let patch_future = client
+        .patch(format!("{url}/repos/acme/demo/issues/2"))
+        .header("Authorization", format!("Bearer {DEFAULT_ADMIN_TOKEN}"))
+        .json(&serde_json::json!({ "title": "blocked" }))
+        .send()
+        .await?;
+    assert_eq!(patch_future.status().as_u16(), 404);
+
+    let reset = client.post(format!("{url}/_emulate/reset")).send().await?;
+    assert_eq!(reset.status().as_u16(), 200);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
+fn run_json_cli(args: &[&str]) -> Result<Value, Box<dyn std::error::Error>> {
+    let out = scrubbed_cmd().args(args).output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "ceval {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn sample_e2e_otlp_trace() -> &'static str {
+    r#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "e2e-trace-1",
+              "spanId": "sp-1",
+              "startTimeUnixNano": "1000000000",
+              "endTimeUnixNano": "1150000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.provider.name", "value": {"stringValue": "openai"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-5.2"}},
+                {"key": "gen_ai.request.temperature", "value": {"doubleValue": 0.0}},
+                {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "120"}},
+                {"key": "gen_ai.usage.output_tokens", "value": {"intValue": 30}},
+                {"key": "gen_ai.input.messages", "value": {"stringValue": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Check key sk-proj-secretvalue123456 for alice@example.invalid\"}]}]"}},
+                {"key": "gen_ai.output.messages", "value": {"stringValue": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Audit passed.\"}]}]"}}
+              ]
+            },
+            {
+              "traceId": "e2e-trace-1",
+              "spanId": "sp-2",
+              "startTimeUnixNano": "1200000000",
+              "endTimeUnixNano": "1220000000",
+              "attributes": [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "execute_tool"}},
+                {"key": "gen_ai.tool.name", "value": {"stringValue": "read_file"}},
+                {"key": "gen_ai.tool.call.id", "value": {"stringValue": "tc-1"}},
+                {"key": "gen_ai.tool.call.arguments", "value": {"stringValue": "{\"path\":\"src/lib.rs\"}"}},
+                {"key": "gen_ai.tool.call.result", "value": {"stringValue": "ok"}}
+              ]
+            }
+          ]
+        }]
+      }],
+      "resourceLogs": [{
+        "scopeLogs": [{
+          "logRecords": [{
+            "traceId": "e2e-trace-1",
+            "eventName": "gen_ai.evaluation.result",
+            "attributes": [
+              {"key": "gen_ai.evaluation.name", "value": {"stringValue": "verdict"}},
+              {"key": "gen_ai.evaluation.score.value", "value": {"doubleValue": 1.0}},
+              {"key": "gen_ai.evaluation.score.label", "value": {"stringValue": "pass"}}
+            ]
+          }]
+        }]
+      }]
+    }"#
+}
+
+#[test]
+fn cli_full_offline_pipeline_ingest_clean_label_export_decode_and_sweep() -> TestResult {
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    let trace_path = dir.path().join("otlp-trace.json");
+    fs::write(&trace_path, sample_e2e_otlp_trace())?;
+
+    let store_str = store_dir.to_str().ok_or("bad store path")?;
+    let trace_str = trace_path.to_str().ok_or("bad trace path")?;
+
+    let ingest_json = run_json_cli(&[
+        "ingest", trace_str, "--store", store_str, "--run-id", "e2e-raw", "--json",
+    ])?;
+    assert_eq!(
+        ingest_json.get("detected_format").and_then(Value::as_str),
+        Some("otlp_json")
+    );
+    assert_eq!(ingest_json.get("persisted"), Some(&Value::Bool(true)));
+
+    let clean_json = run_json_cli(&[
+        "clean",
+        "--store",
+        store_str,
+        "--run",
+        "e2e-raw",
+        "--out-run",
+        "e2e-clean",
+        "--json",
+    ])?;
+    assert!(
+        clean_json
+            .get("redactions")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n >= 2)
+    );
+    let cleaned_disk = fs::read_to_string(store_dir.join("runs/e2e-clean.jsonl"))?;
+    assert!(!cleaned_disk.contains("sk-proj-secretvalue123456"));
+    assert!(!cleaned_disk.contains("alice@example.invalid"));
+
+    let label_json = run_json_cli(&[
+        "label",
+        "--store",
+        store_str,
+        "--run",
+        "e2e-clean",
+        "--json",
+    ])?;
+    let labels = label_json
+        .get("labels")
+        .and_then(Value::as_array)
+        .ok_or("missing labels array")?;
+    assert!(labels.iter().any(|v| v.as_str() == Some("clean_pass")));
+
+    let export_out = scrubbed_cmd()
+        .args([
+            "export",
+            "--store",
+            store_str,
+            "--run",
+            "e2e-clean",
+            "--label",
+            "clean_pass",
+            "--token-only",
+        ])
+        .output()?;
+    assert!(export_out.status.success());
+    let token = String::from_utf8(export_out.stdout)?.trim().to_owned();
+    assert!(token.starts_with("ceval1_"));
+
+    let decoded_json = run_json_cli(&["export", "--decode", &token, "--json"])?;
+    assert_eq!(
+        decoded_json.get("source_run_id").and_then(Value::as_str),
+        Some("e2e-clean")
+    );
+    assert_eq!(
+        decoded_json.get("source_state_hash"),
+        clean_json.get("state_hash")
+    );
+
+    assert_sweep_and_turn_fork(store_str)?;
+    Ok(())
+}
+
+fn assert_sweep_and_turn_fork(store_str: &str) -> TestResult {
+    let sweep_json = run_json_cli(&[
+        "sweep",
+        "--store",
+        store_str,
+        "--run",
+        "e2e-clean",
+        "--step",
+        "0",
+        "--model",
+        "gpt-5.2",
+        "--model",
+        "gemini-2.5-pro",
+        "--temperature",
+        "0.0",
+        "--temperature",
+        "0.4",
+        "--concurrency",
+        "2",
+        "--blend",
+        "pareto",
+        "--json",
+    ])?;
+    assert_eq!(sweep_json.get("total_cells"), Some(&Value::from(4)));
+    let expected_labels = vec![
+        "model=gemini-2.5-pro,temp=0",
+        "model=gemini-2.5-pro,temp=0.4",
+        "model=gpt-5.2,temp=0",
+        "model=gpt-5.2,temp=0.4",
+    ];
+    let actual_labels: Vec<&str> = sweep_json
+        .get("cells")
+        .and_then(Value::as_array)
+        .ok_or("missing sweep cells array")?
+        .iter()
+        .filter_map(|cell| cell.get("setup_label").and_then(Value::as_str))
+        .collect();
+    assert_eq!(actual_labels, expected_labels);
+    assert_sweep_concurrency_and_budget(store_str, &expected_labels)?;
+    assert_eq!(
+        sweep_json
+            .pointer("/blend/strategy")
+            .and_then(Value::as_str),
+        Some("pareto_frontier")
+    );
+    assert!(
+        sweep_json
+            .pointer("/blend/winner")
+            .and_then(Value::as_str)
+            .is_some()
+    );
+
+    let fork_json = run_json_cli(&[
+        "fork",
+        "--store",
+        store_str,
+        "--run",
+        "e2e-clean",
+        "--step",
+        "4",
+        "--mode",
+        "projected",
+        "--drop-turn",
+        "3",
+        "--temperature",
+        "0.2",
+        "--top-p",
+        "0.9",
+        "--json",
+    ])?;
+    assert_eq!(fork_json.get("prefix_verified"), Some(&Value::Bool(true)));
+    assert_eq!(fork_json.get("prefix_rewritten"), Some(&Value::Bool(true)));
+    assert_eq!(
+        sweep_json
+            .pointer("/cells/0/status")
+            .and_then(Value::as_str),
+        Some("completed")
+    );
+    Ok(())
+}
+
+fn assert_sweep_concurrency_and_budget(store_str: &str, expected_labels: &[&str]) -> TestResult {
+    // High concurrency (>256) and omitted --max-cells are allowed without arbitrary ceilings,
+    // and sliding-window execution preserves the exact same deterministic sorted order.
+    let high_conc_json = run_json_cli(&[
+        "sweep",
+        "--store",
+        store_str,
+        "--run",
+        "e2e-clean",
+        "--step",
+        "0",
+        "--model",
+        "gpt-5.2",
+        "--model",
+        "gemini-2.5-pro",
+        "--temperature",
+        "0.0",
+        "--temperature",
+        "0.4",
+        "--concurrency",
+        "512",
+        "--json",
+    ])?;
+    let high_conc_labels: Vec<&str> = high_conc_json
+        .get("cells")
+        .and_then(Value::as_array)
+        .ok_or("missing high concurrency cells array")?
+        .iter()
+        .filter_map(|cell| cell.get("setup_label").and_then(Value::as_str))
+        .collect();
+    assert_eq!(high_conc_labels, expected_labels);
+
+    // Explicit --max-cells still acts as an optional budget guardrail.
+    let capped_sweep = scrubbed_cmd()
+        .args([
+            "sweep",
+            "--store",
+            store_str,
+            "--run",
+            "e2e-clean",
+            "--step",
+            "0",
+            "--model",
+            "gpt-5.2",
+            "--model",
+            "gemini-2.5-pro",
+            "--temperature",
+            "0.0",
+            "--temperature",
+            "0.4",
+            "--max-cells",
+            "2",
+        ])
+        .output()?;
+    assert!(!capped_sweep.status.success());
+    assert!(String::from_utf8_lossy(&capped_sweep.stderr).contains("max_cells"));
+    Ok(())
+}
+
+#[test]
+fn cli_refuses_bad_params_oom_caps_and_missing_store() -> TestResult {
+    let dir = TempDir::new()?;
+    let missing_store = dir.path().join("does-not-exist-store");
+    let missing_str = missing_store.to_str().ok_or("bad missing store path")?;
+
+    // Mistyped --store on fork and sweep fails cleanly and NEVER creates the directory.
+    let bad_fork_store = scrubbed_cmd()
+        .args(["fork", "--store", missing_str, "--run", "r1", "--step", "0"])
+        .output()?;
+    assert!(!bad_fork_store.status.success());
+    assert!(!missing_store.exists());
+
+    let bad_sweep_store = scrubbed_cmd()
+        .args([
+            "sweep",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--step",
+            "0",
+        ])
+        .output()?;
+    assert!(!bad_sweep_store.status.success());
+    assert!(!missing_store.exists());
+
+    // Negative temperature, top_k 0, zero sweep limits, and extreme inputs fail cleanly without OOM.
+    let neg_temp = scrubbed_cmd()
+        .args([
+            "fork",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--step",
+            "0",
+            "--temperature=-1.0",
+        ])
+        .output()?;
+    assert!(!neg_temp.status.success());
+    assert!(
+        String::from_utf8_lossy(&neg_temp.stderr).contains("temperature"),
+        "expected temperature error, got {}",
+        String::from_utf8_lossy(&neg_temp.stderr)
+    );
+
+    let zero_top_k = scrubbed_cmd()
+        .args([
+            "fork",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--step",
+            "0",
+            "--top-k",
+            "0",
+        ])
+        .output()?;
+    assert!(!zero_top_k.status.success());
+    assert!(String::from_utf8_lossy(&zero_top_k.stderr).contains("top_k"));
+
+    let zero_max_cells = scrubbed_cmd()
+        .args([
+            "sweep",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--max-cells",
+            "0",
+        ])
+        .output()?;
+    assert!(!zero_max_cells.status.success());
+    assert!(String::from_utf8_lossy(&zero_max_cells.stderr).contains("--max-cells"));
+
+    let zero_concurrency = scrubbed_cmd()
+        .args([
+            "sweep",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--concurrency",
+            "0",
+        ])
+        .output()?;
+    assert!(!zero_concurrency.status.success());
+    assert!(String::from_utf8_lossy(&zero_concurrency.stderr).contains("--concurrency"));
+
+    // Extreme repeats / max-cells / concurrency must never OOM or create a missing store.
+    let extreme_sweep = scrubbed_cmd()
+        .args([
+            "sweep",
+            "--store",
+            missing_str,
+            "--run",
+            "r1",
+            "--concurrency",
+            "100000000000",
+            "--max-cells",
+            "18446744073709551615",
+            "--repeats",
+            "4294967295",
+        ])
+        .output()?;
+    assert!(!extreme_sweep.status.success());
+    assert!(!missing_store.exists());
+    Ok(())
+}
+
+#[test]
+fn cli_refuses_export_clobber_and_invalid_blend_flags() -> TestResult {
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    let trace_path = dir.path().join("trace.json");
+    fs::write(&trace_path, sample_e2e_otlp_trace())?;
+    let store_str = store_dir.to_str().ok_or("bad store path")?;
+    let trace_str = trace_path.to_str().ok_or("bad trace path")?;
+
+    let _ = run_json_cli(&[
+        "ingest", trace_str, "--store", store_str, "--run-id", "run-keep", "--json",
+    ])?;
+    let token_out = scrubbed_cmd()
+        .args([
+            "export",
+            "--store",
+            store_str,
+            "--run",
+            "run-keep",
+            "--token-only",
+        ])
+        .output()?;
+    assert!(token_out.status.success());
+    let token = String::from_utf8(token_out.stdout)?.trim().to_owned();
+
+    let clobber = scrubbed_cmd()
+        .args(["export", "--decode", &token, "--store", store_str])
+        .output()?;
+    assert!(!clobber.status.success());
+    assert!(String::from_utf8_lossy(&clobber.stderr).contains("--force"));
+
+    let forced = scrubbed_cmd()
+        .args([
+            "export", "--decode", &token, "--store", store_str, "--force", "--json",
+        ])
+        .output()?;
+    assert!(forced.status.success());
+
+    let unknown_weight = scrubbed_cmd()
+        .args([
+            "blend",
+            "--store",
+            store_str,
+            "--run",
+            "run-keep",
+            "--strategy",
+            "weighted",
+            "--weight",
+            "bogus_metric=1.0",
+        ])
+        .output()?;
+    assert!(!unknown_weight.status.success());
+    assert!(String::from_utf8_lossy(&unknown_weight.stderr).contains("unknown blend metric"));
+
+    let mismatched_flag = scrubbed_cmd()
+        .args([
+            "blend",
+            "--store",
+            store_str,
+            "--run",
+            "run-keep",
+            "--strategy",
+            "pareto",
+            "--weight",
+            "pass_rate=1.0",
+        ])
+        .output()?;
+    assert!(!mismatched_flag.status.success());
+    assert!(String::from_utf8_lossy(&mismatched_flag.stderr).contains("--strategy weighted"));
+    Ok(())
+}
+
+fn write_sample_case_and_report(
+    dir: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), Box<dyn std::error::Error>> {
+    let case_path = dir.join("case.json");
+    fs::write(
+        &case_path,
+        r#"{
+          "id": "auth-pr-1",
+          "expected_verdict": "request_changes",
+          "required_citations": ["src/auth.rs"],
+          "golden_findings": [
+            {
+              "id": "g-auth",
+              "file": "src/auth.rs",
+              "line": 20,
+              "severity": "high",
+              "description": "Missing nonce check"
+            }
+          ]
+        }"#,
+    )?;
+    let good_report = dir.join("good.json");
+    fs::write(
+        &good_report,
+        r#"{
+          "blocking": false,
+          "outcome": "request_changes",
+          "summary": "Found nonce bug in src/auth.rs",
+          "failed_analyzers": [],
+          "findings": [
+            {
+              "title": "Missing nonce check",
+              "summary": "Nonce is not verified",
+              "path": "src/auth.rs",
+              "start_line": 22,
+              "severity": "high"
+            }
+          ]
+        }"#,
+    )?;
+    Ok((case_path, good_report))
+}
+
+#[test]
+fn cli_score_case_gate1_and_fail_closed_exit_codes() -> TestResult {
+    let dir = TempDir::new()?;
+    let (case_path, good_report) = write_sample_case_and_report(dir.path())?;
+    let h1 = sha256_bytes(b"sim-before");
+    let h2 = sha256_bytes(b"sim-mutated");
+    let report_str = good_report.to_str().ok_or("bad path")?;
+    let case_str = case_path.to_str().ok_or("bad path")?;
+
+    let ok_out = scrubbed_cmd()
+        .args([
+            "score",
+            report_str,
+            "--case",
+            case_str,
+            "--state-before",
+            h1.as_str(),
+            "--state-after",
+            h1.as_str(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        ok_out.status.success(),
+        "expected score pass, stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout)?;
+    assert_eq!(ok_json.get("passed"), Some(&Value::Bool(true)));
+    assert_eq!(ok_json.pointer("/finding_score/tp"), Some(&Value::from(1)));
+    assert_eq!(ok_json.pointer("/finding_score/fp"), Some(&Value::from(0)));
+    assert_eq!(
+        ok_json.pointer("/finding_score/f1"),
+        Some(&Value::from(1.0))
+    );
+
+    let bad_hash_out = scrubbed_cmd()
+        .args([
+            "score",
+            report_str,
+            "--case",
+            case_str,
+            "--state-before",
+            h1.as_str(),
+            "--state-after",
+            h2.as_str(),
+            "--json",
+        ])
+        .output()?;
+    assert!(!bad_hash_out.status.success());
+    let bad_hash_json: Value = serde_json::from_slice(&bad_hash_out.stdout)?;
+    assert_eq!(bad_hash_json.get("passed"), Some(&Value::Bool(false)));
+
+    let clean_fail = scrubbed_cmd()
+        .args(["score", report_str, "--clean-pr", "--json"])
+        .output()?;
+    assert!(!clean_fail.status.success());
+    let clean_fail_json: Value = serde_json::from_slice(&clean_fail.stdout)?;
+    assert_eq!(clean_fail_json.get("checks_failed"), Some(&Value::from(1)));
+
+    let broken_report = dir.path().join("broken.json");
+    fs::write(
+        &broken_report,
+        r#"{"blocking": false, "outcome": "approve", "failed_analyzers": ["clippy"], "findings": []}"#,
+    )?;
+    let broken_out = scrubbed_cmd()
+        .args(["score", broken_report.to_str().ok_or("bad path")?, "--json"])
+        .output()?;
+    assert!(!broken_out.status.success());
+    let broken_json: Value = serde_json::from_slice(&broken_out.stdout)?;
+    assert_eq!(broken_json.get("non_completed"), Some(&Value::from(1)));
+    Ok(())
+}
+
+fn write_smoke_suite_and_mocks(
+    dir: &Path,
+    repo: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf), Box<dyn std::error::Error>>
+{
+    let suite_path = dir.join("suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "triage-smoke",
+            "cases": [
+                {
+                    "id": "buggy-case",
+                    "repo": repo.to_str().ok_or("bad repo")?,
+                    "base_sha": base_sha,
+                    "head_sha": head_sha,
+                    "expected_verdict": "request_changes",
+                    "required_citations": ["lib.rs"],
+                    "cluster_id": "cluster-a",
+                    "golden_findings": [
+                        {
+                            "id": "g-1",
+                            "file": "lib.rs",
+                            "line": 1,
+                            "severity": "high",
+                            "description": "Return value changed unexpectedly"
+                        }
+                    ]
+                },
+                {
+                    "id": "clean-case",
+                    "clean_pr": true,
+                    "expected_verdict": "approve",
+                    "cluster_id": "cluster-b"
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+
+    let mock_good = dir.join("mock_good.sh");
+    fs::write(
+        &mock_good,
+        r#"#!/bin/sh
+if [ "$CEVAL_CASE_ID" = "buggy-case" ]; then
+  cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"blocking":false,"outcome":"request_changes","summary":"Reviewed lib.rs","failed_analyzers":[],"findings":[{"title":"Unexpected return","summary":"Changed in lib.rs","path":"lib.rs","start_line":1,"severity":"high"}]}
+EOF
+else
+  cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"blocking":false,"outcome":"approve","summary":"Looks clean","failed_analyzers":[],"findings":[]}
+EOF
+fi
+"#,
+    )?;
+
+    let mock_regressed = dir.join("mock_regressed.sh");
+    fs::write(
+        &mock_regressed,
+        r#"#!/bin/sh
+cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"blocking":true,"outcome":"block","summary":"False alarm on lib.rs","failed_analyzers":[],"findings":[{"title":"Noise","summary":"False alarm","path":"lib.rs","start_line":1,"severity":"low"}]}
+EOF
+"#,
+    )?;
+    Ok((suite_path, mock_good, mock_regressed))
+}
+
+#[test]
+fn cli_run_stateless_suite_and_suite_ab_html_report() -> TestResult {
+    let dir = TempDir::new()?;
+    let repo = dir.path().join("repo");
+    let (base_sha, head_sha) = prepare_two_commit_repo(&repo)?;
+    let (suite_path, mock_good, mock_regressed) =
+        write_smoke_suite_and_mocks(dir.path(), &repo, &base_sha, &head_sha)?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+
+    let base_result = dir.path().join("base-result.json");
+    let base_res_str = base_result.to_str().ok_or("bad out")?;
+    let run_base = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--cmd",
+            &format!("sh {}", mock_good.to_str().ok_or("bad script")?),
+            "--trials",
+            "2",
+            "--concurrency",
+            "2",
+            "--strict",
+            "--out",
+            base_res_str,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        run_base.status.success(),
+        "ceval run base failed: {}",
+        String::from_utf8_lossy(&run_base.stderr)
+    );
+    let base_json: Value = serde_json::from_slice(&run_base.stdout)?;
+    assert_eq!(
+        base_json.pointer("/aggregate/total_cases"),
+        Some(&Value::from(2))
+    );
+    assert_eq!(
+        base_json.pointer("/aggregate/completed_trials"),
+        Some(&Value::from(4))
+    );
+    assert_eq!(base_json.pointer("/aggregate/tp"), Some(&Value::from(2)));
+    assert_eq!(base_json.pointer("/aggregate/fp"), Some(&Value::from(0)));
+    assert_eq!(base_json.pointer("/aggregate/f1"), Some(&Value::from(1.0)));
+
+    let bench_compat = scrubbed_cmd()
+        .args(["bench", base_res_str, "--k", "2", "--json"])
+        .output()?;
+    assert!(
+        bench_compat.status.success(),
+        "ceval bench on SuiteRunResult failed: {}",
+        String::from_utf8_lossy(&bench_compat.stderr)
+    );
+
+    let cand_result = dir.path().join("cand-result.json");
+    let cand_res_str = cand_result.to_str().ok_or("bad cand")?;
+    let run_cand = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--cmd",
+            &format!("sh {}", mock_regressed.to_str().ok_or("bad script")?),
+            "--trials",
+            "2",
+            "--baseline",
+            base_res_str,
+            "--out",
+            cand_res_str,
+            "--json",
+        ])
+        .output()?;
+    assert!(!run_cand.status.success());
+    assert!(cand_result.is_file());
+
+    let diff_html = dir.path().join("suite-ab.html");
+    let rep_out = scrubbed_cmd()
+        .args([
+            "report",
+            "--suite-base",
+            base_res_str,
+            "--suite-cand",
+            cand_res_str,
+            "--out",
+            diff_html.to_str().ok_or("bad html")?,
+        ])
+        .output()?;
+    assert!(
+        rep_out.status.success(),
+        "ceval report --suite-base/--suite-cand failed: {}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    let html = fs::read_to_string(&diff_html)?;
+    assert!(html.contains("Suite A/B Diff Report"));
+    assert!(html.contains("Clean-PR False Alarm"));
+    assert!(html.contains("buggy-case"));
+    assert!(html.contains("clean-case"));
+    assert!(html.contains("PASS &rarr; FAIL"));
+    Ok(())
+}
