@@ -9,7 +9,10 @@ use std::sync::Arc;
 use clap::Args;
 use eval_core::grade::{RegressionBudget, TrialStatus};
 use eval_core::suite::{CaseTrialResult, SuiteCase, SuiteRunResult, aggregate_suite_results};
-use eval_drivers::git_pack::prepare_isolated_repo;
+use eval_drivers::git_pack::{
+    ensure_cached_remote_repo, infer_pr_number_from_case_id, is_remote_repo_url,
+    prepare_isolated_repo,
+};
 use eval_drivers::inference::InferenceClient;
 use eval_drivers::martian::TriageReport;
 use eval_drivers::pair_cache::PairCache;
@@ -84,6 +87,9 @@ pub(crate) struct RunArgs {
     /// Optional on-disk atomic pair cache JSON path for Gate 3 verdicts.
     #[arg(long)]
     pub judge_cache: Option<PathBuf>,
+    /// Directory used to cache bare clones of remote case repositories.
+    #[arg(long)]
+    pub repo_cache: Option<PathBuf>,
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -92,6 +98,7 @@ pub(crate) struct RunArgs {
 #[derive(Debug, Clone)]
 struct SharedRunContext {
     suite_dir: PathBuf,
+    repo_cache_dir: PathBuf,
     cmd_template: String,
     timeout_ms: u64,
     system_one: Option<SystemOneClient>,
@@ -183,6 +190,25 @@ fn load_baseline_passing_ids(
     Ok(Some(prev.passing_case_ids()))
 }
 
+fn default_repo_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("ceval").join("repo-cache");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".cache")
+                .join("ceval")
+                .join("repo-cache");
+        }
+    }
+    std::env::temp_dir().join("ceval-repo-cache")
+}
+
 fn build_run_context(args: &RunArgs) -> Result<SharedRunContext, String> {
     let suite_dir = args
         .suite
@@ -190,6 +216,10 @@ fn build_run_context(args: &RunArgs) -> Result<SharedRunContext, String> {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     Ok(SharedRunContext {
         suite_dir,
+        repo_cache_dir: args
+            .repo_cache
+            .clone()
+            .unwrap_or_else(default_repo_cache_dir),
         cmd_template: args.cmd.clone(),
         timeout_ms: args.timeout_secs.saturating_mul(1_000),
         system_one: build_system_one_client_opts(
@@ -275,10 +305,12 @@ async fn execute_single_trial(
 ) -> Result<CaseTrialResult, String> {
     let trial_dir = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
     let output_file = trial_dir.path().join("triage-report.json");
-    let source_repo = case
-        .repo
-        .as_deref()
-        .map(|raw| resolve_local_path(&ctx.suite_dir, raw));
+    let source_repo = match resolve_trial_source_repo(case, ctx).await {
+        Ok(repo) => repo,
+        Err(err) => {
+            return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+        }
+    };
 
     let work_repo_dir =
         match prepare_trial_repo(source_repo.as_deref(), case, trial_dir.path()).await {
@@ -337,6 +369,36 @@ async fn execute_single_trial(
         error,
     })
     .await
+}
+
+async fn resolve_trial_source_repo(
+    case: &SuiteCase,
+    ctx: &SharedRunContext,
+) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = case.repo.as_deref() else {
+        return Ok(None);
+    };
+    if is_remote_repo_url(raw) {
+        let Some(head_sha) = case.head_sha.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(format!(
+                "case '{}' uses remote repo URL '{}' without head_sha; head_sha is required to isolate remote repositories",
+                case.id, raw
+            ));
+        };
+        let pr_number = infer_pr_number_from_case_id(case.id.as_str());
+        let cached = ensure_cached_remote_repo(
+            raw,
+            case.base_sha.as_deref(),
+            Some(head_sha),
+            pr_number,
+            &ctx.repo_cache_dir,
+        )
+        .await
+        .map_err(|err| format!("remote repo cache failed: {err}"))?;
+        Ok(Some(cached))
+    } else {
+        Ok(Some(resolve_local_path(&ctx.suite_dir, raw)))
+    }
 }
 
 async fn prepare_trial_repo(
@@ -687,7 +749,12 @@ fn print_suite_summary(result: &SuiteRunResult) {
 
 #[cfg(test)]
 mod tests {
-    use super::substitute_command_template;
+    use std::path::PathBuf;
+
+    use eval_core::keys::CaseId;
+    use eval_core::suite::SuiteCase;
+
+    use super::{SharedRunContext, resolve_trial_source_repo, substitute_command_template};
 
     #[test]
     fn substitute_command_template_is_quote_aware() {
@@ -707,5 +774,37 @@ mod tests {
             substitute_command_template("tool --msg \"say \\\"hi\\\" {case_id}\" --trial {trial}"),
             "tool --msg \"say \\\"hi\\\" ${CEVAL_CASE_ID}\" --trial \"${CEVAL_TRIAL}\""
         );
+    }
+
+    #[tokio::test]
+    async fn remote_repo_without_head_sha_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let case = SuiteCase {
+            id: CaseId::new("acme-widget-1")?,
+            repo: Some("https://example.invalid/acme/widget.git".to_owned()),
+            base_sha: None,
+            head_sha: None,
+            github_emulate: None,
+            clean_pr: false,
+            expected_verdict: None,
+            required_citations: Vec::new(),
+            golden_findings: Vec::new(),
+            cluster_id: None,
+        };
+        let ctx = SharedRunContext {
+            suite_dir: PathBuf::from("."),
+            repo_cache_dir: std::env::temp_dir().join("ceval-test-unused-cache"),
+            cmd_template: "true".to_owned(),
+            timeout_ms: 5_000,
+            system_one: None,
+            inference: None,
+            judge_model: "test-model".to_owned(),
+            pair_cache: None,
+        };
+        let err = resolve_trial_source_repo(&case, &ctx)
+            .await
+            .err()
+            .ok_or("expected remote repo without head_sha to fail closed")?;
+        assert!(err.contains("head_sha"));
+        Ok(())
     }
 }

@@ -12,12 +12,14 @@ use eval_core::protocol::{
     SystemOneQuestion, ToolSpec,
 };
 use eval_drivers::git_pack::{
-    DEFAULT_MAX_DIFF_BYTES, compute_git_diff_files, parse_unified_diff, prepare_isolated_repo,
+    DEFAULT_MAX_DIFF_BYTES, GitPackError, compute_git_diff_files, ensure_cached_remote_repo,
+    infer_pr_number_from_case_id, is_remote_repo_url, parse_unified_diff, prepare_isolated_repo,
 };
 use eval_drivers::harbor::{HarborDriverError, import_harbor_dir, run_harbor_verifier};
 use eval_drivers::inference::{
-    InferenceClient, MAX_INFERENCE_RESPONSE_BYTES, ProviderConfig, ProviderKind,
-    build_provider_payload, classify_http_failure, parse_provider_response, resolve_provider_url,
+    InferenceClient, InferenceDriverError, MAX_CA_CERT_BYTES, MAX_INFERENCE_RESPONSE_BYTES,
+    ProviderConfig, ProviderKind, build_provider_payload, classify_http_failure,
+    format_authorization_header, parse_provider_response, resolve_provider_url,
 };
 use eval_drivers::martian::{
     MartianFalseNegative, MartianPrToolEval, MartianTruePositive, score_one_martian_pr,
@@ -164,6 +166,94 @@ async fn git_pack_real_diff_and_isolated_repo_scrubs_remotes_and_future() -> Tes
     );
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed.first().map(|f| f.status.as_str()), Some("renamed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ensure_cached_remote_repo_fetches_pr_ref_caches_and_rejects_option_injection() -> TestResult
+{
+    let work_dir = TempDir::new()?;
+    let bare_origin = TempDir::new()?;
+    let cache_dir = TempDir::new()?;
+    let iso_dir = TempDir::new()?;
+
+    let work = work_dir.path();
+    run_git_sync(work, &["init", "-b", "main"])?;
+    run_git_sync(work, &["config", "user.email", "eval@example.com"])?;
+    run_git_sync(work, &["config", "user.name", "Eval Bot"])?;
+    run_git_sync(work, &["config", "commit.gpgsign", "false"])?;
+
+    fs::write(work.join("lib.rs"), "pub fn version() -> u32 { 1 }\n")?;
+    run_git_sync(work, &["add", "lib.rs"])?;
+    run_git_sync(work, &["commit", "-m", "base commit"])?;
+    let base_sha = run_git_sync(work, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+
+    run_git_sync(work, &["checkout", "-b", "pr-42"])?;
+    fs::write(work.join("lib.rs"), "pub fn version() -> u32 { 2 }\n")?;
+    run_git_sync(work, &["add", "lib.rs"])?;
+    run_git_sync(work, &["commit", "-m", "pr 42 change"])?;
+    let head_sha = run_git_sync(work, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned();
+
+    let bare_path = bare_origin.path().join("origin.git");
+    let work_str = work.to_string_lossy().into_owned();
+    let bare_str = bare_path.to_string_lossy().into_owned();
+    run_git_sync(work, &["clone", "--bare", &work_str, &bare_str])?;
+    run_git_sync(&bare_path, &["update-ref", "refs/pull/42/head", &head_sha])?;
+    run_git_sync(&bare_path, &["branch", "-D", "pr-42"])?;
+
+    let remote_url = format!("file://{}", bare_path.display());
+    assert!(is_remote_repo_url(&remote_url));
+    assert_eq!(infer_pr_number_from_case_id("acme-widget-42"), Some(42));
+    assert_eq!(infer_pr_number_from_case_id("no-number"), None);
+
+    let cached_bare = ensure_cached_remote_repo(
+        &remote_url,
+        Some(&base_sha),
+        Some(&head_sha),
+        Some(42),
+        cache_dir.path(),
+    )
+    .await?;
+    assert!(cached_bare.join("HEAD").is_file());
+
+    // Second call hits the warm cache at the exact same deterministic path.
+    let cached_again = ensure_cached_remote_repo(
+        &remote_url,
+        Some(&base_sha),
+        Some(&head_sha),
+        Some(42),
+        cache_dir.path(),
+    )
+    .await?;
+    assert_eq!(cached_bare, cached_again);
+
+    let isolated = prepare_isolated_repo(&cached_bare, iso_dir.path(), &head_sha).await?;
+    assert_eq!(isolated.pinned_commit, head_sha);
+    assert_eq!(run_git_sync(iso_dir.path(), &["remote"])?.trim(), "");
+    assert_eq!(run_git_sync(iso_dir.path(), &["tag"])?.trim(), "");
+    assert_eq!(
+        fs::read_to_string(iso_dir.path().join("lib.rs"))?,
+        "pub fn version() -> u32 { 2 }\n"
+    );
+
+    // Reject option-injection URLs and disallowed schemes.
+    let opt_err =
+        ensure_cached_remote_repo("--upload-pack=evil", None, None, None, cache_dir.path()).await;
+    assert!(matches!(opt_err, Err(GitPackError::InvalidRemoteUrl(_))));
+
+    let http_err = ensure_cached_remote_repo(
+        "http://example.invalid/repo.git",
+        None,
+        None,
+        None,
+        cache_dir.path(),
+    )
+    .await;
+    assert!(matches!(http_err, Err(GitPackError::InvalidRemoteUrl(_))));
     Ok(())
 }
 
@@ -939,4 +1029,123 @@ fn inference_payloads_wire_top_p_and_top_k_across_all_four_providers() {
     let oa_chat = build_provider_payload(ProviderKind::OpenAiChatCompat, &req);
     assert_eq!(oa_chat.get("top_p"), Some(&serde_json::json!(0.9)));
     assert_eq!(oa_chat.get("top_k"), Some(&serde_json::json!(40)));
+}
+
+#[test]
+fn inference_format_authorization_header_basic_and_bearer() -> TestResult {
+    assert_eq!(
+        format_authorization_header("  Basic dXNlcjpwYXNz  "),
+        "Basic dXNlcjpwYXNz"
+    );
+    assert_eq!(
+        format_authorization_header("  sk-test-token  "),
+        "Bearer sk-test-token"
+    );
+
+    let chat_with_reasoning = parse_provider_response(
+        ProviderKind::OpenAiChatCompat,
+        "muse-glimmer",
+        br#"{"model":"muse-glimmer","choices":[{"message":{"reasoning_content":"step 1","content":"final answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":4}}"#,
+        12,
+    )
+    .map_err(|e| e.message)?;
+    assert_eq!(
+        chat_with_reasoning.message.content,
+        vec![InferenceContentPart::Text {
+            text: "final answer".to_owned(),
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn inference_client_fails_closed_on_missing_or_invalid_ca_cert() -> TestResult {
+    let dir = TempDir::new()?;
+
+    let mut missing_cfg = ProviderConfig::new(
+        ProviderKind::OpenAiChatCompat,
+        "https://example.invalid",
+        None,
+    );
+    missing_cfg.ca_cert_path = Some(dir.path().join("missing-ca.pem"));
+    assert!(matches!(
+        InferenceClient::new(missing_cfg),
+        Err(InferenceDriverError::CaCert(_))
+    ));
+
+    let bad_pem = dir.path().join("bad-ca.pem");
+    fs::write(&bad_pem, b"not a valid pem bundle")?;
+    let mut bad_cfg = ProviderConfig::new(
+        ProviderKind::OpenAiChatCompat,
+        "https://example.invalid",
+        None,
+    );
+    bad_cfg.ca_cert_path = Some(bad_pem);
+    assert!(matches!(
+        InferenceClient::new(bad_cfg),
+        Err(InferenceDriverError::CaCert(_))
+    ));
+
+    let huge_pem = dir.path().join("huge-ca.pem");
+    fs::write(&huge_pem, vec![b'A'; MAX_CA_CERT_BYTES + 1])?;
+    let mut huge_cfg = ProviderConfig::new(
+        ProviderKind::OpenAiChatCompat,
+        "https://example.invalid",
+        None,
+    );
+    huge_cfg.ca_cert_path = Some(huge_pem);
+    assert!(matches!(
+        InferenceClient::new(huge_cfg),
+        Err(InferenceDriverError::CaCert(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn resolve_provider_url_normalizes_v1_base_without_double_prefix() {
+    for (kind, base, expected) in [
+        (
+            ProviderKind::OpenAiChatCompat,
+            "https://host.invalid:8443",
+            "https://host.invalid:8443/v1/chat/completions",
+        ),
+        (
+            ProviderKind::OpenAiChatCompat,
+            "https://host.invalid:8443/v1",
+            "https://host.invalid:8443/v1/chat/completions",
+        ),
+        (
+            ProviderKind::OpenAiChatCompat,
+            "https://host.invalid:8443/v1/",
+            "https://host.invalid:8443/v1/chat/completions",
+        ),
+        (
+            ProviderKind::OpenAiChatCompat,
+            "https://host.invalid:8443/v1/chat/completions",
+            "https://host.invalid:8443/v1/chat/completions",
+        ),
+        (
+            ProviderKind::OpenAiResponses,
+            "https://api.openai.com",
+            "https://api.openai.com/v1/responses",
+        ),
+        (
+            ProviderKind::OpenAiResponses,
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/responses",
+        ),
+        (
+            ProviderKind::OpenAiResponses,
+            "https://api.openai.com/v1/",
+            "https://api.openai.com/v1/responses",
+        ),
+        (
+            ProviderKind::OpenAiResponses,
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/responses",
+        ),
+    ] {
+        let cfg = ProviderConfig::new(kind, base, None);
+        assert_eq!(resolve_provider_url(&cfg, "test-model"), expected);
+    }
 }

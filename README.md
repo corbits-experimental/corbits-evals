@@ -65,7 +65,7 @@ ceval report --suite-base base.json --suite-cand candidate.json --out diff.html
 
 ## Suite Format
 
-`ceval run` accepts JSON or TOML suite manifests (`SuiteManifest`). Each trial receives `CEVAL_CASE_ID`, `CEVAL_REPO_DIR`, `CEVAL_BASE_SHA`, `CEVAL_HEAD_SHA`, `CEVAL_GITHUB_URL`, `CEVAL_OUTPUT_FILE`, and `CEVAL_TRIAL` in its environment.
+`ceval run` accepts JSON or TOML suite manifests (`SuiteManifest`). Remote `repo` URLs (`https://`, `ssh://`, `git@`, `file://`) are shallow-cached as bare repos under `--repo-cache` (default `$TMPDIR/ceval-repo-cache`) before per-trial isolation. Each trial receives `CEVAL_CASE_ID`, `CEVAL_REPO_DIR`, `CEVAL_BASE_SHA`, `CEVAL_HEAD_SHA`, `CEVAL_GITHUB_URL`, `CEVAL_OUTPUT_FILE`, and `CEVAL_TRIAL` in its environment.
 
 ```json
 {

@@ -2,13 +2,17 @@
 //! (`/v1/responses`), Google Gen AI (`generateContent`), Anthropic Messages (`/v1/messages`),
 //! and `OpenAI`-compatible Chat Completions (local Qwen4).
 
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eval_core::protocol::{
     InferenceContentPart, InferenceFailure, InferenceFailureKind, InferenceMessage,
     InferenceRequest, InferenceResponse, InferenceRole, InferenceUsage, StopReason,
 };
-use reqwest::Client;
+use reqwest::header::AUTHORIZATION;
+use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -20,6 +24,8 @@ pub enum InferenceDriverError {
     EmptyEndpoint,
     #[error("HTTP client initialization failed: {0}")]
     HttpClient(String),
+    #[error("custom CA certificate failed: {0}")]
+    CaCert(String),
 }
 
 /// Supported Gate 3 provider wire protocols implementing Corbits Core `inference.complete`.
@@ -40,6 +46,7 @@ pub struct ProviderConfig {
     pub api_key: Option<String>,
     pub timeout: Duration,
     pub anthropic_version: String,
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 /// Pure-Rust Gate 3 HTTP adapter implementing `InferenceRequest -> Result<InferenceResponse, InferenceFailure>`.
@@ -55,6 +62,9 @@ pub const DEFAULT_INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default Anthropic API version header.
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Maximum custom CA PEM bundle size accepted when configuring TLS (1 MiB).
+pub const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
+
 /// Maximum HTTP response body size accepted from an inference provider (16 MiB).
 pub const MAX_INFERENCE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -68,6 +78,7 @@ impl ProviderConfig {
             api_key,
             timeout: DEFAULT_INFERENCE_TIMEOUT,
             anthropic_version: DEFAULT_ANTHROPIC_VERSION.to_owned(),
+            ca_cert_path: None,
         }
     }
 }
@@ -76,13 +87,19 @@ impl InferenceClient {
     /// Constructs a new [`InferenceClient`] for the selected wire protocol.
     ///
     /// # Errors
-    /// Returns [`InferenceDriverError`] if `base_url` is empty or the HTTP client cannot build.
+    /// Returns [`InferenceDriverError`] if `base_url` is empty, a configured CA bundle
+    /// cannot be loaded, or the HTTP client cannot build.
     pub fn new(config: ProviderConfig) -> Result<Self, InferenceDriverError> {
         if config.base_url.trim().is_empty() {
             return Err(InferenceDriverError::EmptyEndpoint);
         }
-        let client = Client::builder()
-            .timeout(config.timeout)
+        let mut builder = Client::builder().timeout(config.timeout);
+        if let Some(ca_path) = resolve_ca_cert_path(&config) {
+            for cert in load_ca_certificates(&ca_path)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
             .build()
             .map_err(|err| InferenceDriverError::HttpClient(err.to_string()))?;
         Ok(Self { client, config })
@@ -146,6 +163,8 @@ pub fn resolve_provider_url(config: &ProviderConfig, model: &str) -> String {
         ProviderKind::OpenAiResponses => {
             if base.ends_with("/v1/responses") {
                 base.to_owned()
+            } else if base.ends_with("/v1") {
+                format!("{base}/responses")
             } else {
                 format!("{base}/v1/responses")
             }
@@ -167,6 +186,8 @@ pub fn resolve_provider_url(config: &ProviderConfig, model: &str) -> String {
         ProviderKind::OpenAiChatCompat => {
             if base.ends_with("/v1/chat/completions") {
                 base.to_owned()
+            } else if base.ends_with("/v1") {
+                format!("{base}/chat/completions")
             } else {
                 format!("{base}/v1/chat/completions")
             }
@@ -275,6 +296,63 @@ async fn read_response_capped(
     Ok(out)
 }
 
+/// Formats an `Authorization` header value, preserving `Basic ...` verbatim and
+/// prefixing `Bearer ` for standard API keys.
+#[must_use]
+pub fn format_authorization_header(api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    if trimmed.starts_with("Basic ") {
+        return trimmed.to_owned();
+    }
+    format!("Bearer {trimmed}")
+}
+
+fn resolve_ca_cert_path(config: &ProviderConfig) -> Option<PathBuf> {
+    if let Some(path) = &config.ca_cert_path
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.clone());
+    }
+    for key in ["CEVAL_CA_CERT", "SSL_CERT_FILE"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn load_ca_certificates(path: &Path) -> Result<Vec<Certificate>, InferenceDriverError> {
+    let file = File::open(path).map_err(|err| {
+        InferenceDriverError::CaCert(format!("cannot open {}: {err}", path.display()))
+    })?;
+    let limit = u64::try_from(MAX_CA_CERT_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).map_err(|err| {
+        InferenceDriverError::CaCert(format!("cannot read {}: {err}", path.display()))
+    })?;
+    if buf.len() > MAX_CA_CERT_BYTES {
+        return Err(InferenceDriverError::CaCert(format!(
+            "{} exceeds {MAX_CA_CERT_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let certs = Certificate::from_pem_bundle(&buf).map_err(|err| {
+        InferenceDriverError::CaCert(format!("invalid PEM bundle {}: {err}", path.display()))
+    })?;
+    if certs.is_empty() {
+        return Err(InferenceDriverError::CaCert(format!(
+            "no PEM certificates found in {}",
+            path.display()
+        )));
+    }
+    Ok(certs)
+}
+
 fn apply_provider_auth(
     mut builder: reqwest::RequestBuilder,
     config: &ProviderConfig,
@@ -286,7 +364,9 @@ fn apply_provider_auth(
         return builder;
     };
     match config.kind {
-        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChatCompat => builder.bearer_auth(key),
+        ProviderKind::OpenAiResponses | ProviderKind::OpenAiChatCompat => {
+            builder.header(AUTHORIZATION, format_authorization_header(key))
+        }
         ProviderKind::GoogleGenAi => builder.header("x-goog-api-key", key),
         ProviderKind::AnthropicMessages => builder.header("x-api-key", key),
     }

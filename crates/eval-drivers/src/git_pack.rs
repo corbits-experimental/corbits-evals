@@ -11,6 +11,8 @@ use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::store::acquire_advisory_lock;
+
 /// Errors returned while preparing isolated git worktrees or computing diffs.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum GitPackError {
@@ -28,6 +30,8 @@ pub enum GitPackError {
     Io(String),
     #[error("invalid revision '{0}'")]
     InvalidRevision(String),
+    #[error("invalid remote repository URL '{0}'")]
+    InvalidRemoteUrl(String),
 }
 
 /// Metadata describing an isolated git clone/worktree scrubbed of remotes and tags.
@@ -38,11 +42,96 @@ pub struct IsolatedWorktree {
     pub remotes_scrubbed: usize,
 }
 
-/// Default timeout for git operations (30 seconds).
+/// Default timeout for local git operations (30 seconds).
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for remote git fetch operations (120 seconds).
+pub const DEFAULT_GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default maximum unified diff size captured into memory (16 MiB).
 pub const DEFAULT_MAX_DIFF_BYTES: usize = 16 * 1024 * 1024;
+
+/// Returns `true` if `raw` uses a supported remote git URL scheme (`https://`, `ssh://`,
+/// `git@`, or `file://`).
+#[must_use]
+pub fn is_remote_repo_url(raw: &str) -> bool {
+    raw.starts_with("https://")
+        || raw.starts_with("ssh://")
+        || raw.starts_with("git@")
+        || raw.starts_with("file://")
+}
+
+/// Infers a trailing GitHub PR number from a case identifier such as `org-repo-42`.
+#[must_use]
+pub fn infer_pr_number_from_case_id(case_id: &str) -> Option<u64> {
+    let (_, suffix) = case_id.rsplit_once('-')?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pr = suffix.parse::<u64>().ok()?;
+    if pr == 0 { None } else { Some(pr) }
+}
+
+/// Ensures a deterministic bare git cache exists under `cache_dir` for `repo_url`,
+/// fetching `base_sha` and `head_sha` shallowly (`--depth=1 --no-tags`) only when missing.
+///
+/// Concurrent callers are serialized per repository URL via an OS advisory lock file
+/// (`<cache_dir>/<sha256>.lock`). If direct fetch of `head_sha` fails and `pr_number` is
+/// provided, falls back to fetching `refs/pull/<N>/head`.
+///
+/// # Errors
+/// Returns [`GitPackError`] if `repo_url` or revisions are invalid, locking fails,
+/// or git initialization/fetching fails.
+pub async fn ensure_cached_remote_repo(
+    repo_url: &str,
+    base_sha: Option<&str>,
+    head_sha: Option<&str>,
+    pr_number: Option<u64>,
+    cache_dir: &Path,
+) -> Result<PathBuf, GitPackError> {
+    validate_remote_url(repo_url)?;
+    if let Some(base) = base_sha {
+        validate_rev_arg(base)?;
+    }
+    if let Some(head) = head_sha {
+        validate_rev_arg(head)?;
+    }
+
+    ensure_cache_dir_secure(cache_dir).await?;
+
+    let url_hash = sha256_bytes(repo_url.as_bytes());
+    let bare_repo = cache_dir.join(format!("{}.git", url_hash.as_str()));
+    let lock_path = cache_dir.join(format!("{}.lock", url_hash.as_str()));
+
+    let _lock = tokio::task::spawn_blocking(move || acquire_advisory_lock(&lock_path))
+        .await
+        .map_err(|err| GitPackError::Io(format!("repo cache lock task join error: {err}")))?
+        .map_err(|err| GitPackError::Io(err.to_string()))?;
+
+    if !bare_repo.join("HEAD").is_file() {
+        tokio::fs::create_dir_all(&bare_repo)
+            .await
+            .map_err(|err| GitPackError::Io(err.to_string()))?;
+        run_git_bounded(
+            &bare_repo,
+            &["init", "--bare"],
+            DEFAULT_GIT_TIMEOUT,
+            64 * 1024,
+        )
+        .await?;
+    }
+
+    configure_origin_remote(&bare_repo, repo_url).await?;
+
+    if let Some(base) = base_sha {
+        ensure_commit_fetched(&bare_repo, base, None).await?;
+    }
+    if let Some(head) = head_sha {
+        ensure_commit_fetched(&bare_repo, head, pr_number).await?;
+    }
+
+    Ok(bare_repo)
+}
 
 /// Computes real [`PullFileSeed`] entries (with unified patches, additions, and deletions)
 /// from `git diff base_rev..head_rev` inside `repo_dir`.
@@ -285,6 +374,117 @@ fn validate_rev_arg(rev: &str) -> Result<(), GitPackError> {
     if rev.is_empty() || rev.starts_with('-') || rev.contains('\0') {
         return Err(GitPackError::InvalidRevision(rev.to_owned()));
     }
+    Ok(())
+}
+
+fn validate_remote_url(repo_url: &str) -> Result<(), GitPackError> {
+    if repo_url.is_empty()
+        || repo_url.starts_with('-')
+        || repo_url.contains('\0')
+        || !is_remote_repo_url(repo_url)
+    {
+        return Err(GitPackError::InvalidRemoteUrl(repo_url.to_owned()));
+    }
+    Ok(())
+}
+
+async fn ensure_cache_dir_secure(cache_dir: &Path) -> Result<(), GitPackError> {
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .map_err(|err| GitPackError::Io(err.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .map_err(|err| GitPackError::Io(err.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn configure_origin_remote(bare_repo: &Path, repo_url: &str) -> Result<(), GitPackError> {
+    let set_res = run_git_bounded(
+        bare_repo,
+        &["remote", "set-url", "origin", repo_url],
+        DEFAULT_GIT_TIMEOUT,
+        64 * 1024,
+    )
+    .await;
+    if set_res.is_ok() {
+        return Ok(());
+    }
+    run_git_bounded(
+        bare_repo,
+        &["remote", "add", "origin", repo_url],
+        DEFAULT_GIT_TIMEOUT,
+        64 * 1024,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn commit_exists_in_repo(repo_dir: &Path, rev: &str) -> bool {
+    let spec = format!("{rev}^{{commit}}");
+    run_git_bounded(
+        repo_dir,
+        &["cat-file", "-e", &spec],
+        DEFAULT_GIT_TIMEOUT,
+        64 * 1024,
+    )
+    .await
+    .is_ok()
+}
+
+async fn ensure_commit_fetched(
+    bare_repo: &Path,
+    rev: &str,
+    pr_number: Option<u64>,
+) -> Result<(), GitPackError> {
+    if !commit_exists_in_repo(bare_repo, rev).await {
+        let direct_res = run_git_bounded(
+            bare_repo,
+            &["fetch", "--depth=1", "--no-tags", "origin", rev],
+            DEFAULT_GIT_FETCH_TIMEOUT,
+            256 * 1024,
+        )
+        .await;
+        if let Err(direct_err) = direct_res {
+            let Some(pr) = pr_number else {
+                return Err(direct_err);
+            };
+            let pr_ref = format!("refs/pull/{pr}/head");
+            run_git_bounded(
+                bare_repo,
+                &["fetch", "--depth=1", "--no-tags", "origin", &pr_ref],
+                DEFAULT_GIT_FETCH_TIMEOUT,
+                256 * 1024,
+            )
+            .await?;
+            if !commit_exists_in_repo(bare_repo, rev).await {
+                return Err(direct_err);
+            }
+        }
+    }
+
+    // Pin the commit under refs/heads/ so `git clone --no-tags --no-checkout`
+    // from this bare cache always transfers its objects.
+    let spec = format!("{rev}^{{commit}}");
+    let resolved = run_git_bounded(
+        bare_repo,
+        &["rev-parse", "--verify", &spec],
+        DEFAULT_GIT_TIMEOUT,
+        64 * 1024,
+    )
+    .await?;
+    let oid = resolved.trim();
+    let ref_name = format!("refs/heads/ceval-{oid}");
+    run_git_bounded(
+        bare_repo,
+        &["update-ref", &ref_name, oid],
+        DEFAULT_GIT_TIMEOUT,
+        64 * 1024,
+    )
+    .await?;
     Ok(())
 }
 

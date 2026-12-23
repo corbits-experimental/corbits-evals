@@ -634,7 +634,7 @@ async fn run_gate3_judge(
         temperature: Some(0.0),
         top_p: None,
         top_k: None,
-        max_tokens: Some(256),
+        max_tokens: Some(2048),
         metadata: BTreeMap::new(),
     };
 
