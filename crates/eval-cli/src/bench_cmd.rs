@@ -377,59 +377,59 @@ fn sanitize_case_id(raw: &str) -> Result<CaseId, String> {
 }
 
 fn print_human_bench(rep: &BenchReport) {
-    let pass_at_k_text = rep
-        .mean_pass_at_k
-        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
-    let pass_pow_k_text = rep
-        .mean_pass_pow_k
-        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
+    let gate_badge = if rep.gate_passed {
+        crate::output::render_badge_pass("PASS")
+    } else {
+        crate::output::render_badge_fail("FAIL")
+    };
+    let pass_at_k_row = rep.mean_pass_at_k.map_or_else(
+        || "n/a".to_owned(),
+        |v| crate::output::render_bar(&format!("pass@{}", rep.k), v, 16),
+    );
+    let pass_pow_k_row = rep.mean_pass_pow_k.map_or_else(
+        || "n/a".to_owned(),
+        |v| crate::output::render_bar(&format!("pass^{}", rep.k), v, 16),
+    );
 
     let mut rows = vec![
+        ("Gate", gate_badge),
         ("Source", rep.source.clone()),
-        (
-            "Config",
-            format!("k={} | fail_closed={}", rep.k, rep.fail_closed),
-        ),
         (
             "Trials",
             format!(
-                "{} completed, {} non-completed across {} cluster(s)",
-                rep.completed_trials, rep.non_completed_trials, rep.total_clusters
+                "{} completed, {} incomplete across {} cluster(s) (k={}, fail_closed={})",
+                rep.completed_trials,
+                rep.non_completed_trials,
+                rep.total_clusters,
+                rep.k,
+                rep.fail_closed
             ),
         ),
-        (
-            "Estimators",
-            format!(
-                "mean pass@{}={pass_at_k_text} | mean pass^{}={pass_pow_k_text}",
-                rep.k, rep.k
-            ),
-        ),
+        ("Pass@k", pass_at_k_row),
+        ("Pass^k", pass_pow_k_row),
     ];
     if let Some(stats) = &rep.clustered_stats {
         rows.push((
             "Clustered SE",
             format!(
-                "{:.4} +/- {:.4} SE (95% CI [{:.4}, {:.4}])",
-                stats.mean, stats.standard_error, stats.ci95_low, stats.ci95_high
+                "{:.1}% +/- {:.1}% SE (95% CI [{:.1}%, {:.1}%])",
+                stats.mean * 100.0,
+                stats.standard_error * 100.0,
+                stats.ci95_low * 100.0,
+                stats.ci95_high * 100.0
             ),
         ));
     }
     if let Some(reg) = &rep.regression {
         rows.push((
-            "Regression",
-            format!(
-                "passed={} | newly_missed={} | newly_fixed={} | drop={:.4}",
-                reg.passed,
-                reg.newly_missed.len(),
+            "vs Baseline",
+            crate::output::format_baseline_delta(
                 reg.newly_fixed.len(),
-                reg.pass_rate_drop
+                reg.newly_missed.len(),
+                reg.pass_rate_drop,
             ),
         ));
     }
-    rows.push((
-        "Gate",
-        if rep.gate_passed { "PASS" } else { "FAIL" }.to_owned(),
-    ));
     println!("{}", crate::output::render_card("Sealed Bench", &rows, &[]));
 }
 

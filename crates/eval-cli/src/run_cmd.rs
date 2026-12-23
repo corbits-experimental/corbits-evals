@@ -652,99 +652,136 @@ fn substitute_command_template(template: &str) -> String {
 
 fn print_suite_summary(result: &SuiteRunResult) {
     let agg = &result.aggregate;
-    let pass_at_k_text = agg
-        .mean_pass_at_k
-        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
-    let pass_pow_k_text = agg
-        .mean_pass_pow_k
-        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}"));
+    let passed_trials = result.trials.iter().filter(|t| t.passed).count();
+    let failed_trials = result.trials.len().saturating_sub(passed_trials);
+    let pass_rate = if agg.completed_trials == 0 {
+        0.0
+    } else {
+        f64::from(u32::try_from(passed_trials).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(agg.completed_trials).unwrap_or(u32::MAX))
+    };
+
+    let has_regression = result.regression.as_ref().is_some_and(|r| !r.passed);
+    let ship_gate = if has_regression {
+        crate::output::render_badge_fail("REGRESSION")
+    } else if !result.gate_passed || agg.non_completed_trials > 0 || failed_trials > 0 {
+        crate::output::render_badge_fail("FAIL")
+    } else {
+        crate::output::render_badge_pass("PASS")
+    };
+
+    let pass_detail = if agg.non_completed_trials > 0 {
+        format!(
+            "({passed_trials}/{} trials, {} incomplete)",
+            agg.completed_trials, agg.non_completed_trials
+        )
+    } else {
+        format!("({passed_trials}/{} trials)", agg.completed_trials)
+    };
 
     let mut rows = vec![
-        ("Suite", result.suite_name.clone()),
+        ("Ship Gate", ship_gate),
         (
-            "Trials",
+            "Pass Rate",
             format!(
-                "{} case(s) x {} | {} completed, {} non-completed",
-                agg.total_cases,
-                agg.trials_per_case,
-                agg.completed_trials,
-                agg.non_completed_trials
+                "{}  {pass_detail}",
+                crate::output::render_bar("", pass_rate, 16)
+            ),
+        ),
+        ("Score (F1)", crate::output::render_bar("", agg.f1, 16)),
+        (
+            "Precision / Recall",
+            format!(
+                "{:.1}% / {:.1}%  (TP {}  FP {}  FN {})",
+                agg.precision * 100.0,
+                agg.recall * 100.0,
+                agg.tp,
+                agg.fp,
+                agg.fn_count
             ),
         ),
         (
-            "Findings",
+            "Clean-PR False Alarms",
             format!(
-                "TP={} FP={} FN={} | P={:.4} R={:.4} F1={:.4}",
-                agg.tp, agg.fp, agg.fn_count, agg.precision, agg.recall, agg.f1
-            ),
-        ),
-        (
-            "Pass@k / Pass^k",
-            format!(
-                "pass@{}={pass_at_k_text} | pass^{}={pass_pow_k_text}",
-                agg.trials_per_case, agg.trials_per_case
-            ),
-        ),
-        (
-            "Clean-PR FA",
-            format!(
-                "{}/{} ({:.2}%)",
+                "{}/{} ({:.1}%)",
                 agg.clean_pr_false_alarms,
                 agg.clean_prs,
                 agg.clean_pr_false_alarm_rate * 100.0
             ),
         ),
-        ("Mean Latency", format!("{:.1} ms", agg.mean_latency_ms)),
     ];
-    if let Some(stats) = &agg.clustered_stats {
+    if agg.trials_per_case > 1
+        && let (Some(pk), Some(ppk)) = (agg.mean_pass_at_k, agg.mean_pass_pow_k)
+    {
         rows.push((
-            "Clustered SE",
+            "Consistency",
             format!(
-                "{:.4} +/- {:.4} (95% CI [{:.4}, {:.4}], {} clusters)",
-                stats.mean,
-                stats.standard_error,
-                stats.ci95_low,
-                stats.ci95_high,
-                stats.cluster_count
+                "pass@{} {:.1}%  |  pass^{} {:.1}%",
+                agg.trials_per_case,
+                pk * 100.0,
+                agg.trials_per_case,
+                ppk * 100.0
             ),
         ));
     }
     if let Some(reg) = &result.regression {
         rows.push((
-            "Regression",
-            format!(
-                "passed={} | newly_missed={} | newly_fixed={} | drop={:.4}",
-                reg.passed,
-                reg.newly_missed.len(),
+            "vs Baseline",
+            crate::output::format_baseline_delta(
                 reg.newly_fixed.len(),
-                reg.pass_rate_drop
+                reg.newly_missed.len(),
+                reg.pass_rate_drop,
             ),
         ));
     }
+    if let Some(stats) = &agg.clustered_stats {
+        rows.push((
+            "Clustered SE",
+            format!(
+                "{:.1}% +/- {:.1}%  (95% CI [{:.1}%, {:.1}%], {} clusters)",
+                stats.mean * 100.0,
+                stats.standard_error * 100.0,
+                stats.ci95_low * 100.0,
+                stats.ci95_high * 100.0,
+                stats.cluster_count
+            ),
+        ));
+    }
+    rows.push(("Avg Time", format!("{:.0} ms", agg.mean_latency_ms)));
 
+    let table = render_suite_case_table(result);
+    let title = format!("Suite Run: {}", result.suite_name);
+    println!("{}", crate::output::render_card(&title, &rows, &[table]));
+}
+
+fn render_suite_case_table(result: &SuiteRunResult) -> String {
     let case_rows: Vec<[String; 6]> = result
         .cases
         .iter()
         .map(|c| {
+            let case_ok = c.gate1_all_passed
+                && c.completed_trials > 0
+                && c.passed_trials == c.completed_trials;
+            let status_badge = if case_ok {
+                crate::output::render_badge_pass("PASS")
+            } else {
+                crate::output::render_badge_fail("FAIL")
+            };
             [
                 c.case_id.as_str().to_owned(),
+                status_badge,
                 format!("{}/{}", c.passed_trials, c.completed_trials),
                 format!("{}/{}/{}", c.tp, c.fp, c.fn_count),
-                format!("{:.3}", c.f1),
-                if c.gate1_all_passed { "PASS" } else { "FAIL" }.to_owned(),
+                format!("{:.1}%", c.f1 * 100.0),
                 format!("{:.0}ms", c.mean_latency_ms),
             ]
         })
         .collect();
-    let table = crate::output::render_table(
-        ["Case", "Pass", "TP/FP/FN", "F1", "Gate 1", "Latency"],
+    crate::output::render_table(
+        ["Case", "Status", "Pass", "TP/FP/FN", "F1", "Time"],
         case_rows,
-        &[1, 2, 3, 5],
-    );
-    println!(
-        "{}",
-        crate::output::render_card("Suite Run", &rows, &[table])
-    );
+        &[2, 3, 4, 5],
+    )
 }
 
 #[cfg(test)]

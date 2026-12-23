@@ -390,13 +390,22 @@ pub(crate) fn run_clean(args: &CleanArgs) -> Result<(), String> {
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
         println!("{rendered}");
     } else {
+        let mut rows = vec![
+            ("Status", crate::output::render_badge_pass("CLEANED")),
+            (
+                "Run",
+                format!("{} -> {}", summary.source_run, summary.cleaned_run),
+            ),
+            ("Entries", summary.entries.to_string()),
+            ("Redactions", summary.redactions.to_string()),
+            ("Collapsed", summary.collapsed_entries.to_string()),
+        ];
+        if let Some(path) = &summary.persisted_path {
+            rows.push(("Output", path.clone()));
+        }
         println!(
-            "Cleaned {} -> {} (redactions={}, collapsed={}, entries={})",
-            summary.source_run,
-            summary.cleaned_run,
-            summary.redactions,
-            summary.collapsed_entries,
-            summary.entries
+            "{}",
+            crate::output::render_card("Clean Summary", &rows, &[])
         );
     }
     Ok(())
@@ -423,15 +432,38 @@ pub(crate) fn run_label(args: &LabelArgs) -> Result<(), String> {
         let rendered = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         println!("{rendered}");
     } else {
+        let status_badge = if report.labels.is_empty() {
+            crate::output::render_badge_pass("CLEAN")
+        } else {
+            crate::output::render_badge_warn(&format!("{} LABEL(S)", report.labels.len()))
+        };
         let joined = if report.labels.is_empty() {
-            "<none>".to_owned()
+            "none".to_owned()
         } else {
             report.labels.join(", ")
         };
-        println!("Labels for {}: {joined}", report.run_id);
-        for hit in &report.hits {
-            println!("  - [{}] {}", hit.label, hit.reason);
+        let rows = [
+            ("Status", status_badge),
+            ("Run", report.run_id.as_str().to_owned()),
+            ("Labels", joined),
+        ];
+        let mut blocks = Vec::new();
+        if !report.hits.is_empty() {
+            let hit_rows: Vec<[String; 2]> = report
+                .hits
+                .iter()
+                .map(|hit| [hit.label.clone(), hit.reason.clone()])
+                .collect();
+            blocks.push(crate::output::render_table(
+                ["Label", "Reason"],
+                hit_rows,
+                &[],
+            ));
         }
+        println!(
+            "{}",
+            crate::output::render_card("Label Summary", &rows, &blocks)
+        );
     }
     Ok(())
 }

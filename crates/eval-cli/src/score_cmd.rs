@@ -320,15 +320,38 @@ async fn score_judge_pairs(path: &Path, args: &ScoreArgs) -> Result<(), String> 
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
         println!("{rendered}");
     } else {
-        println!(
-            "Pair Scoring  : {} total | gate2={} gate3={} cache_hits={} | matched={} non_completed={}",
-            summary.total_pairs,
-            summary.gate2_resolved,
-            summary.gate3_resolved,
-            summary.cache_hits,
-            summary.matched,
-            summary.non_completed
-        );
+        let gate_badge = if summary.non_completed == 0 {
+            crate::output::render_badge_pass("PASS")
+        } else {
+            crate::output::render_badge_fail("FAIL")
+        };
+        let match_rate = if summary.total_pairs == 0 {
+            0.0
+        } else {
+            f64::from(u32::try_from(summary.matched).unwrap_or(u32::MAX))
+                / f64::from(u32::try_from(summary.total_pairs).unwrap_or(u32::MAX))
+        };
+        let rows = [
+            ("Gate 2/3", gate_badge),
+            (
+                "Matched",
+                format!(
+                    "{}  ({}/{})",
+                    crate::output::render_bar("", match_rate, 16),
+                    summary.matched,
+                    summary.total_pairs
+                ),
+            ),
+            (
+                "Routing",
+                format!(
+                    "Gate 2: {}  |  Gate 3: {}  |  Cache hits: {}",
+                    summary.gate2_resolved, summary.gate3_resolved, summary.cache_hits
+                ),
+            ),
+            ("Incomplete", summary.non_completed.to_string()),
+        ];
+        println!("{}", crate::output::render_card("Pair Scoring", &rows, &[]));
     }
     if summary.non_completed > 0 {
         return Err(format!(
@@ -457,26 +480,34 @@ fn print_case_trial_result(result: &CaseTrialResult, as_json: bool) -> Result<()
         println!("{out}");
         return Ok(());
     }
+    let gate1_ok = result.status.is_completed() && result.checks.iter().all(|c| c.passed);
+    let gate1_badge = if gate1_ok {
+        crate::output::render_badge_pass("PASS")
+    } else {
+        crate::output::render_badge_fail("FAIL")
+    };
     let mut rows = vec![
         ("Case", result.case_id.as_str().to_owned()),
-        (
-            "Status",
-            format!("{:?} (passed={})", result.status, result.passed),
-        ),
+        ("Gate 1", format!("{gate1_badge}  ({:?})", result.status)),
         (
             "Verdict",
             format!(
-                "{:?} (expected={:?})",
+                "{:?} (expected {:?})",
                 result.verdict, result.expected_verdict
             ),
         ),
     ];
     if let Some(score) = &result.finding_score {
+        rows.push(("Score (F1)", crate::output::render_bar("", score.f1, 16)));
         rows.push((
-            "Findings",
+            "Precision / Recall",
             format!(
-                "TP={} FP={} FN={} | P={:.4} R={:.4} F1={:.4}",
-                score.tp, score.fp, score.fn_count, score.precision, score.recall, score.f1
+                "{:.1}% / {:.1}%  (TP {}  FP {}  FN {})",
+                score.precision * 100.0,
+                score.recall * 100.0,
+                score.tp,
+                score.fp,
+                score.fn_count
             ),
         ));
     }
@@ -486,15 +517,16 @@ fn print_case_trial_result(result: &CaseTrialResult, as_json: bool) -> Result<()
             .checks
             .iter()
             .map(|c| {
-                [
-                    c.name.clone(),
-                    if c.passed { "PASS" } else { "FAIL" }.to_owned(),
-                    c.detail.clone(),
-                ]
+                let badge = if c.passed {
+                    crate::output::render_badge_pass("PASS")
+                } else {
+                    crate::output::render_badge_fail("FAIL")
+                };
+                [c.name.clone(), badge, c.detail.clone()]
             })
             .collect();
         blocks.push(crate::output::render_table(
-            ["Gate 1 Check", "Result", "Detail"],
+            ["Gate 1 Check", "Status", "Detail"],
             check_rows,
             &[],
         ));
@@ -785,27 +817,34 @@ fn print_martian_reports(reports: &[MartianToolScoreReport], as_json: bool) -> R
 }
 
 fn render_martian_report_card(rep: &MartianToolScoreReport) -> String {
+    let gate_badge = if rep.non_completed_prs == 0 {
+        crate::output::render_badge_pass("PASS")
+    } else {
+        crate::output::render_badge_fail("INCOMPLETE")
+    };
     let mut summary = vec![
+        ("Gate 1", gate_badge),
+        ("Score (F1)", crate::output::render_bar("", rep.f1, 16)),
         (
             "PRs",
             format!(
-                "{} total ({} completed, {} non-completed)",
+                "{} total ({} completed, {} incomplete)",
                 rep.total_prs, rep.completed_prs, rep.non_completed_prs
             ),
         ),
         (
             "Counts",
             format!(
-                "golden={} | candidates={}",
+                "golden {}  |  candidates {}",
                 rep.total_golden, rep.total_candidates
             ),
         ),
         (
-            "Clean PRs",
+            "Clean-PR False Alarms",
             format!(
-                "{} (false alarms: {}, rate: {:.2}%)",
-                rep.clean_prs,
+                "{}/{} ({:.1}%)",
                 rep.clean_pr_false_alarms,
+                rep.clean_prs,
                 rep.clean_pr_false_alarm_rate * 100.0
             ),
         ),
@@ -973,27 +1012,33 @@ fn emit_triage_batch_summary(summary: &TriageBatchSummary, args: &ScoreArgs) -> 
         println!("{out}");
         return Ok(());
     }
+    let gate1_badge = if summary.checks_failed == 0 && summary.non_completed == 0 {
+        crate::output::render_badge_pass("PASS")
+    } else {
+        crate::output::render_badge_fail("FAIL")
+    };
     let mut rows = vec![
+        ("Gate 1", gate1_badge),
         (
             "Reports",
             format!(
-                "{} ({} completed, {} non-completed)",
+                "{} ({} completed, {} incomplete)",
                 summary.reports, summary.completed, summary.non_completed
             ),
         ),
         (
             "Findings",
             format!(
-                "{} total | {} clean | {} blocking",
+                "{} total  |  {} clean  |  {} blocking",
                 summary.total_findings, summary.clean_reports, summary.blocking_reports
             ),
         ),
     ];
     if args.clean_pr || args.expected_verdict.is_some() {
         rows.push((
-            "Gate 1",
+            "Checks",
             format!(
-                "{} passed, {} failed (clean-PR false alarm rate: {:.2}%)",
+                "{} passed, {} failed (clean-PR false alarm rate: {:.1}%)",
                 summary.checks_passed,
                 summary.checks_failed,
                 summary.clean_pr_false_alarm_rate * 100.0
@@ -1041,7 +1086,13 @@ fn score_run_entries(
         let out = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
         println!("{out}");
     } else {
+        let gate_badge = if summary.trial_status.is_completed() && summary.checks_failed == 0 {
+            crate::output::render_badge_pass("PASS")
+        } else {
+            crate::output::render_badge_fail("FAIL")
+        };
         let rows = [
+            ("Gate 1", gate_badge),
             ("Run", summary.run_id.clone()),
             ("Status", format!("{:?}", summary.trial_status)),
             ("Steps", summary.step_count.to_string()),
@@ -1052,7 +1103,7 @@ fn score_run_entries(
             (
                 "Tokens",
                 format!(
-                    "in={} out={} cached={}",
+                    "in {}  out {}  cached {}",
                     summary.input_tokens, summary.output_tokens, summary.cached_input_tokens
                 ),
             ),
