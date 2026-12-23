@@ -1,4 +1,4 @@
-//! `corbits-eval mcp`: native JSON-RPC 2.0 stdio MCP server exposing
+//! `ceval mcp`: native JSON-RPC 2.0 stdio MCP server exposing
 //! `eval_list_runs`, `eval_score_run`, `eval_diff_runs`, `eval_fork_plan`,
 //! and `eval_import_harbor` with bounded stdin reads, strict JSON-RPC error codes,
 //! read-only `--store` confinement, and optional `--root` confinement for Harbor imports.
@@ -17,7 +17,7 @@ use eval_drivers::store::FsLogStore;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-/// CLI arguments for `corbits-eval mcp`.
+/// CLI arguments for `ceval mcp`.
 #[derive(Debug, Args)]
 pub(crate) struct McpArgs {
     /// Read-only filesystem store root confining all run queries.

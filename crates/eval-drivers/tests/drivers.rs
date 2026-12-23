@@ -11,6 +11,7 @@ use eval_core::protocol::{
     InferenceRole, LogEntry, LogEvent, LogStore, RunFinishStatus, StopReason, SystemOneBand,
     SystemOneQuestion, ToolSpec,
 };
+use eval_core::suite::{AssertionTarget, CaseAssertion, SuiteCase, evaluate_case_assertions};
 use eval_drivers::git_pack::{
     DEFAULT_MAX_DIFF_BYTES, GitPackError, compute_git_diff_files, ensure_cached_remote_repo,
     infer_pr_number_from_case_id, is_remote_repo_url, parse_unified_diff, prepare_isolated_repo,
@@ -19,7 +20,8 @@ use eval_drivers::harbor::{HarborDriverError, import_harbor_dir, run_harbor_veri
 use eval_drivers::inference::{
     InferenceClient, InferenceDriverError, MAX_CA_CERT_BYTES, MAX_INFERENCE_RESPONSE_BYTES,
     ProviderConfig, ProviderKind, build_provider_payload, classify_http_failure,
-    format_authorization_header, parse_provider_response, resolve_provider_url,
+    format_authorization_header, load_image_data_url, parse_provider_response,
+    resolve_provider_url,
 };
 use eval_drivers::martian::{
     MartianFalseNegative, MartianPrToolEval, MartianTruePositive, score_one_martian_pr,
@@ -28,6 +30,10 @@ use eval_drivers::mirror::{MirrorError, MirrorOptions, neutralize_mentions, plan
 use eval_drivers::pair_cache::{PairCache, PairJudgeEntry};
 use eval_drivers::store::{FsBlobStore, FsLogStore};
 use eval_drivers::subject::{SubjectCommand, run_subject};
+use eval_drivers::suite::{
+    GenericTrialPayload, ScoreGenericCaseParams, TriageMetricsPayload,
+    collect_assertion_observation, is_generic_case, score_generic_case,
+};
 use eval_drivers::system_one::{
     MAX_SYSTEM_ONE_RESPONSE_BYTES, SystemOneClient, SystemOneOutcome, SystemOneQuestionKind,
     SystemOneTypedRequest, parse_system_one_response,
@@ -347,6 +353,7 @@ fn inference_four_providers_and_fail_closed_pair_cache() -> TestResult {
         top_p: None,
         top_k: None,
         max_tokens: Some(256),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
 
@@ -451,6 +458,7 @@ fn inference_structured_tool_calls_without_text_flattening() -> TestResult {
         top_p: None,
         top_k: None,
         max_tokens: None,
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let chat_payload = build_provider_payload(ProviderKind::OpenAiChatCompat, &tool_req);
@@ -894,6 +902,7 @@ async fn loopback_inference_complete_structured_tools_and_cap() -> TestResult {
         top_p: None,
         top_k: None,
         max_tokens: Some(64),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let parsed = chat_client
@@ -1010,6 +1019,7 @@ fn inference_payloads_wire_top_p_and_top_k_across_all_four_providers() {
         top_p: Some(0.9),
         top_k: Some(40),
         max_tokens: Some(128),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let oa_resp = build_provider_payload(ProviderKind::OpenAiResponses, &req);
@@ -1148,4 +1158,247 @@ fn resolve_provider_url_normalizes_v1_base_without_double_prefix() {
         let cfg = ProviderConfig::new(kind, base, None);
         assert_eq!(resolve_provider_url(&cfg, "test-model"), expected);
     }
+}
+
+#[test]
+fn inference_multimodal_vision_payloads_and_png_data_url_loader() -> TestResult {
+    let dir = TempDir::new()?;
+    let png_path = dir.path().join("shot.bin");
+    // Minimal PNG magic header + dummy payload bytes (extension intentionally non-png to verify magic bytes).
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    fs::write(&png_path, &png_bytes)?;
+
+    let data_url = load_image_data_url(&png_path)?;
+    assert!(data_url.starts_with("data:image/png;base64,"));
+
+    let bad_path = dir.path().join("notes.txt");
+    fs::write(&bad_path, b"not an image")?;
+    assert!(matches!(
+        load_image_data_url(&bad_path),
+        Err(InferenceDriverError::Image(_))
+    ));
+
+    // Empty images keeps plain string content on OpenAiChatCompat.
+    let plain_req = InferenceRequest {
+        model: "muse-glimmer-1.5-30b".to_owned(),
+        system: Some("Visual judge.".to_owned()),
+        messages: vec![InferenceMessage {
+            role: InferenceRole::User,
+            content: vec![InferenceContentPart::Text {
+                text: "Check layout.".to_owned(),
+            }],
+        }],
+        tools: Vec::new(),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        max_tokens: Some(256),
+        images: Vec::new(),
+        metadata: BTreeMap::new(),
+    };
+    let plain_chat = build_provider_payload(ProviderKind::OpenAiChatCompat, &plain_req);
+    assert_eq!(
+        plain_chat
+            .pointer("/messages/1/content")
+            .and_then(serde_json::Value::as_str),
+        Some("Check layout.")
+    );
+
+    // Non-empty images emits multimodal parts across all four providers.
+    let mut vision_req = plain_req;
+    vision_req.images = vec![data_url.clone()];
+
+    let chat_payload = build_provider_payload(ProviderKind::OpenAiChatCompat, &vision_req);
+    assert_eq!(
+        chat_payload
+            .pointer("/messages/1/content/0/type")
+            .and_then(serde_json::Value::as_str),
+        Some("text")
+    );
+    assert_eq!(
+        chat_payload
+            .pointer("/messages/1/content/1/type")
+            .and_then(serde_json::Value::as_str),
+        Some("image_url")
+    );
+    assert_eq!(
+        chat_payload
+            .pointer("/messages/1/content/1/image_url/url")
+            .and_then(serde_json::Value::as_str),
+        Some(data_url.as_str())
+    );
+
+    let resp_payload = build_provider_payload(ProviderKind::OpenAiResponses, &vision_req);
+    assert_eq!(
+        resp_payload
+            .pointer("/input/0/content/0/type")
+            .and_then(serde_json::Value::as_str),
+        Some("input_text")
+    );
+    assert_eq!(
+        resp_payload
+            .pointer("/input/0/content/1/type")
+            .and_then(serde_json::Value::as_str),
+        Some("input_image")
+    );
+    assert_eq!(
+        resp_payload
+            .pointer("/input/0/content/1/image_url")
+            .and_then(serde_json::Value::as_str),
+        Some(data_url.as_str())
+    );
+
+    let anth_payload = build_provider_payload(ProviderKind::AnthropicMessages, &vision_req);
+    assert_eq!(
+        anth_payload
+            .pointer("/messages/0/content/1/type")
+            .and_then(serde_json::Value::as_str),
+        Some("image")
+    );
+    assert_eq!(
+        anth_payload
+            .pointer("/messages/0/content/1/source/media_type")
+            .and_then(serde_json::Value::as_str),
+        Some("image/png")
+    );
+
+    let google_payload = build_provider_payload(ProviderKind::GoogleGenAi, &vision_req);
+    assert_eq!(
+        google_payload
+            .pointer("/contents/0/parts/1/inlineData/mimeType")
+            .and_then(serde_json::Value::as_str),
+        Some("image/png")
+    );
+    Ok(())
+}
+
+#[test]
+fn generic_assertion_collector_scores_and_rejects_path_traversal() -> TestResult {
+    let parent = TempDir::new()?;
+    let work_dir = parent.path().join("work");
+    fs::create_dir_all(&work_dir)?;
+    fs::write(
+        work_dir.join("summary.md"),
+        "status: ok\nall checks green\n",
+    )?;
+    fs::write(parent.path().join("secret.txt"), "top-secret-outside")?;
+
+    let case = SuiteCase {
+        id: CaseId::new("generic/assertion-e2e")?,
+        repo: None,
+        base_sha: None,
+        head_sha: None,
+        github_emulate: None,
+        clean_pr: false,
+        expected_verdict: None,
+        required_citations: Vec::new(),
+        golden_findings: Vec::new(),
+        cluster_id: None,
+        state_dir: None,
+        input: None,
+        tags: Vec::new(),
+        assertions: vec![
+            CaseAssertion::ExitCode { expected: 0 },
+            CaseAssertion::FileExists {
+                path: "summary.md".to_owned(),
+            },
+            CaseAssertion::TextContains {
+                needle: "all checks green".to_owned(),
+                target: AssertionTarget::File {
+                    path: "summary.md".to_owned(),
+                },
+            },
+            CaseAssertion::JsonPathEq {
+                path: "result.status".to_owned(),
+                expected: serde_json::json!("ok"),
+            },
+            CaseAssertion::ToolCalled {
+                tool: "read_file".to_owned(),
+            },
+            CaseAssertion::ToolNotCalled {
+                tool: "rm_rf".to_owned(),
+            },
+            CaseAssertion::FileExists {
+                path: "../secret.txt".to_owned(),
+            },
+        ],
+    };
+    assert!(is_generic_case(&case));
+
+    let payload = GenericTrialPayload {
+        output: Some(serde_json::json!({ "result": { "status": "ok" } })),
+        text: None,
+        prompt_tokens: 0,
+        total_tokens: 0,
+        tool_calls: 0,
+        tools_called: vec!["read_file".to_owned()],
+        refused_tool_calls: vec!["rm_rf".to_owned()],
+        artifacts: vec!["summary.md".to_owned()],
+        metrics: Some(TriageMetricsPayload {
+            prompt_tokens: 120,
+            completion_tokens: 30,
+            executed_commands: 2,
+        }),
+    };
+
+    let obs = collect_assertion_observation(&case, Some(&work_dir), Some(0), "ok", &payload);
+    assert!(obs.existing_files.contains("summary.md"));
+    assert!(!obs.existing_files.contains("../secret.txt"));
+
+    let checks = evaluate_case_assertions(&case.assertions, &obs);
+    assert_eq!(checks.len(), 7);
+    // First 6 assertions pass; the `../secret.txt` traversal assertion MUST fail.
+    assert!(checks.iter().take(6).all(|c| c.passed));
+    assert_eq!(checks.get(6).map(|c| c.passed), Some(false));
+
+    let scored = score_generic_case(&ScoreGenericCaseParams {
+        case: &case,
+        status: TrialStatus::Completed,
+        observation: &obs,
+        payload: &payload,
+        trial: 0,
+        latency_ms: 42,
+        error: None,
+    });
+    assert!(!scored.passed);
+    assert_eq!(scored.prompt_tokens, 120);
+    assert_eq!(scored.total_tokens, 150);
+    assert_eq!(scored.tool_calls, 2);
+    assert_eq!(scored.refused_tool_calls, vec!["rm_rf".to_owned()]);
+    assert_eq!(scored.artifacts, vec!["summary.md".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn is_generic_case_returns_false_for_triage_case_with_expected_verdict() -> TestResult {
+    let triage_case = SuiteCase {
+        id: CaseId::new("triage/verdict-only")?,
+        repo: None,
+        base_sha: None,
+        head_sha: None,
+        github_emulate: None,
+        clean_pr: false,
+        expected_verdict: Some(eval_core::grade::TriageVerdict::RequestChanges),
+        required_citations: Vec::new(),
+        golden_findings: Vec::new(),
+        cluster_id: None,
+        state_dir: None,
+        input: None,
+        tags: Vec::new(),
+        assertions: Vec::new(),
+    };
+    assert!(!is_generic_case(&triage_case));
+    Ok(())
+}
+
+#[test]
+fn load_image_data_url_rejects_spoofed_png_extension() -> TestResult {
+    let dir = TempDir::new()?;
+    let spoofed_png = dir.path().join("spoofed.png");
+    fs::write(&spoofed_png, b"not a real png")?;
+    assert!(matches!(
+        load_image_data_url(&spoofed_png),
+        Err(InferenceDriverError::Image(_))
+    ));
+    Ok(())
 }

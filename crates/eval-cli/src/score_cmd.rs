@@ -1,4 +1,4 @@
-//! `corbits-eval score`: scores Martian 50 `evaluations.json`, Triage JSON report files/dirs,
+//! `ceval score`: scores Martian 50 `evaluations.json`, Triage JSON report files/dirs,
 //! recorded JSONL run logs, or Gate 2 System One / Gate 3 cached `InferenceClient` pair files.
 
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ use eval_drivers::system_one::{
 };
 use serde::{Deserialize, Serialize};
 
-/// CLI arguments for `corbits-eval score`.
+/// CLI arguments for `ceval score`.
 #[derive(Debug, Args)]
 pub(crate) struct ScoreArgs {
     /// Path to Martian `evaluations.json`, Triage JSON report (file or dir), judge pairs JSON, or run `.jsonl` (or run ID with `--store`).
@@ -202,7 +202,7 @@ impl From<JudgeProviderArg> for ProviderKind {
     }
 }
 
-/// Executes `corbits-eval score`.
+/// Executes `ceval score`.
 ///
 /// # Errors
 /// Returns an error if the target cannot be loaded, parsed, or scored.
@@ -384,6 +384,10 @@ fn resolve_cli_suite_case(report_path: &Path, args: &ScoreArgs) -> Result<SuiteC
             required_citations: Vec::new(),
             golden_findings: Vec::new(),
             cluster_id: None,
+            state_dir: None,
+            input: None,
+            tags: Vec::new(),
+            assertions: Vec::new(),
         }
     };
 
@@ -667,6 +671,7 @@ async fn run_gate3_judge(
         top_p: None,
         top_k: None,
         max_tokens: Some(2048),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
 

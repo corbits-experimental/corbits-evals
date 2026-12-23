@@ -619,6 +619,7 @@ fn ingest_otlp_model_span(
         top_p: attrs.get("gen_ai.request.top_p").and_then(as_f64),
         top_k: attrs.get("gen_ai.request.top_k").and_then(as_u32),
         max_tokens: attrs.get("gen_ai.request.max_tokens").and_then(as_u32),
+        images: Vec::new(),
         metadata,
     };
 
@@ -992,6 +993,7 @@ fn ingest_posthog_generation(props: &serde_json::Map<String, Value>, builder: &m
         top_p: props.get("$ai_top_p").and_then(as_f64),
         top_k: props.get("$ai_top_k").and_then(as_u32),
         max_tokens: props.get("$ai_max_tokens").and_then(as_u32),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
 
@@ -1175,6 +1177,7 @@ fn ingest_claude_assistant(
         top_p: None,
         top_k: None,
         max_tokens: None,
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     builder.push_model_pair(
@@ -1591,6 +1594,7 @@ fn emit_simple_model_turn(
         top_p: None,
         top_k: None,
         max_tokens: None,
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     builder.push_model_pair(

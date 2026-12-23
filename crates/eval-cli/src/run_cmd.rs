@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use clap::Args;
 use eval_core::grade::{RegressionBudget, TrialStatus};
-use eval_core::suite::{CaseTrialResult, SuiteCase, SuiteRunResult, aggregate_suite_results};
+use eval_core::suite::{
+    CaseAssertion, CaseTrialResult, SuiteBaselinePolicy, SuiteCase, SuiteManifest, SuiteRunResult,
+    aggregate_suite_results, evaluate_suite_baseline,
+};
 use eval_drivers::git_pack::{
     ensure_cached_remote_repo, infer_pr_number_from_case_id, is_remote_repo_url,
     prepare_isolated_repo,
@@ -17,10 +20,11 @@ use eval_drivers::inference::InferenceClient;
 use eval_drivers::martian::TriageReport;
 use eval_drivers::pair_cache::PairCache;
 use eval_drivers::store::{atomic_write_file, read_file_bounded};
-use eval_drivers::subject::{SubjectCommand, run_subject};
+use eval_drivers::subject::{SubjectCommand, SubjectOutput, run_subject};
 use eval_drivers::suite::{
-    JudgeConfig, MAX_SUITE_FILE_BYTES, ScoreTriageCaseParams, load_suite_manifest,
-    score_triage_case,
+    GenericTrialPayload, JudgeConfig, MAX_SUITE_FILE_BYTES, ScoreGenericCaseParams,
+    ScoreTriageCaseParams, collect_assertion_observation, is_generic_case, load_suite_manifest,
+    score_generic_case, score_triage_case,
 };
 use eval_drivers::system_one::SystemOneClient;
 use tempfile::TempDir;
@@ -39,7 +43,7 @@ const MAX_REPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) struct RunArgs {
     /// Path to a stateless suite manifest (JSON or TOML).
     pub suite: PathBuf,
-    /// Opaque single-shot shell command for the subject under evaluation.
+    /// Single-shot shell command for the subject under evaluation.
     #[arg(long)]
     pub cmd: String,
     /// Number of independent trials per case.
@@ -51,10 +55,13 @@ pub(crate) struct RunArgs {
     /// Per-trial subject timeout in seconds.
     #[arg(long, default_value_t = 300)]
     pub timeout_secs: u64,
+    /// Filter cases to those matching any requested tag (repeatable or comma-separated).
+    #[arg(long = "tag", value_delimiter = ',')]
+    pub tags: Vec<String>,
     /// Optional path to write the complete `SuiteRunResult` JSON artifact.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Optional previous `SuiteRunResult` JSON file for regression-budget gating.
+    /// Optional previous `SuiteRunResult` JSON file for regression and budget gating.
     #[arg(long)]
     pub baseline: Option<PathBuf>,
     /// Maximum newly-missed cases allowed when `--baseline` is provided.
@@ -63,7 +70,19 @@ pub(crate) struct RunArgs {
     /// Maximum aggregate pass-rate drop (0.0..=1.0) allowed when `--baseline` is provided.
     #[arg(long, default_value_t = 0.02)]
     pub max_drop: f64,
-    /// Exit non-zero if any trial fails a Gate 1 check, misses a golden finding, or fails closed.
+    /// Case ID that must flip from failing in `--baseline` to passing 100% (repeatable).
+    #[arg(long = "expect-fix")]
+    pub expect_fix: Vec<String>,
+    /// Maximum candidate/baseline mean latency ratio allowed when `--baseline` is provided.
+    #[arg(long)]
+    pub max_latency_ratio: Option<f64>,
+    /// Maximum candidate/baseline mean total tokens ratio allowed when `--baseline` is provided.
+    #[arg(long)]
+    pub max_tokens_ratio: Option<f64>,
+    /// Maximum candidate/baseline mean tool calls ratio allowed when `--baseline` is provided.
+    #[arg(long)]
+    pub max_tool_calls_ratio: Option<f64>,
+    /// Exit non-zero if any trial fails a check, misses a golden finding, or fails closed.
     #[arg(long)]
     pub strict: bool,
     /// Optional Gate 2 System One endpoint URL (`/v1/systemone`).
@@ -113,8 +132,11 @@ struct SharedRunContext {
 /// Returns an error if manifest loading, subject orchestration, regression gating, or strict checks fail.
 pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     validate_run_args(args)?;
-    let manifest = load_suite_manifest(&args.suite)?;
-    let baseline_passed = load_baseline_passing_ids(args.baseline.as_deref())?;
+    let manifest = filter_manifest_by_tags(load_suite_manifest(&args.suite)?, &args.tags)?;
+    let baseline_suite = load_baseline_suite(args.baseline.as_deref())?;
+    let baseline_passed = baseline_suite
+        .as_ref()
+        .map(SuiteRunResult::passing_case_ids);
     let ctx = Arc::new(build_run_context(args)?);
 
     let trial_results = run_all_trials(&manifest.cases, args.trials, args.concurrency, ctx).await?;
@@ -133,7 +155,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
         max_drop: args.max_drop,
     };
 
-    let result = aggregate_suite_results(
+    let mut result = aggregate_suite_results(
         suite_name,
         args.cmd.clone(),
         &manifest,
@@ -143,6 +165,22 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
         baseline_passed.as_ref().map(|_| &budget),
     )
     .map_err(|e| e.to_string())?;
+
+    if let Some(base) = &baseline_suite {
+        let policy = SuiteBaselinePolicy {
+            max_miss: args.max_miss,
+            max_drop: args.max_drop,
+            expect_fix: args.expect_fix.clone(),
+            max_latency_ratio: args.max_latency_ratio,
+            max_tokens_ratio: args.max_tokens_ratio,
+            max_tool_calls_ratio: args.max_tool_calls_ratio,
+        };
+        let summary = evaluate_suite_baseline(base, &result, &policy);
+        if !summary.passed {
+            result.gate_passed = false;
+        }
+        result.baseline_regression = Some(summary);
+    }
 
     if let Some(out_path) = &args.out {
         let bytes = serde_json::to_vec_pretty(&result).map_err(|e| e.to_string())?;
@@ -175,19 +213,56 @@ fn validate_run_args(args: &RunArgs) -> Result<(), String> {
             args.max_drop
         ));
     }
+    validate_ratio_flag("--max-latency-ratio", args.max_latency_ratio)?;
+    validate_ratio_flag("--max-tokens-ratio", args.max_tokens_ratio)?;
+    validate_ratio_flag("--max-tool-calls-ratio", args.max_tool_calls_ratio)?;
     Ok(())
 }
 
-fn load_baseline_passing_ids(
-    baseline: Option<&Path>,
-) -> Result<Option<Vec<eval_core::keys::CaseId>>, String> {
+fn validate_ratio_flag(flag: &str, value: Option<f64>) -> Result<(), String> {
+    if let Some(ratio) = value
+        && (!ratio.is_finite() || ratio <= 0.0)
+    {
+        return Err(format!("{flag} must be finite and > 0.0, got {ratio}"));
+    }
+    Ok(())
+}
+
+fn filter_manifest_by_tags(
+    mut manifest: SuiteManifest,
+    raw_tags: &[String],
+) -> Result<SuiteManifest, String> {
+    let requested: Vec<&str> = raw_tags
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if requested.is_empty() {
+        return Ok(manifest);
+    }
+    manifest.cases.retain(|case| {
+        case.tags
+            .iter()
+            .any(|tag| requested.iter().any(|req| req == tag))
+    });
+    if manifest.cases.is_empty() {
+        return Err(format!(
+            "no cases matched --tag filter: {}",
+            requested.join(", ")
+        ));
+    }
+    Ok(manifest)
+}
+
+fn load_baseline_suite(baseline: Option<&Path>) -> Result<Option<SuiteRunResult>, String> {
     let Some(base_path) = baseline else {
         return Ok(None);
     };
     let bytes = read_file_bounded(base_path, MAX_SUITE_FILE_BYTES).map_err(|e| e.to_string())?;
     let prev: SuiteRunResult = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
-    Ok(Some(prev.passing_case_ids()))
+    Ok(Some(prev))
 }
 
 fn default_repo_cache_dir() -> PathBuf {
@@ -278,6 +353,33 @@ async fn run_all_trials(
 }
 
 fn enforce_run_gates(result: &SuiteRunResult, strict: bool) -> Result<(), String> {
+    if let Some(br) = &result.baseline_regression
+        && !br.passed
+    {
+        let mut reasons = Vec::new();
+        if !br.regressed_cases.is_empty() {
+            reasons.push(format!("{} regressed case(s)", br.regressed_cases.len()));
+        }
+        if !br.expected_fixes_unmet.is_empty() {
+            reasons.push(br.expected_fixes_unmet.join("; "));
+        }
+        if !br.budget_violations.is_empty() {
+            reasons.push(br.budget_violations.join("; "));
+        }
+        if !br.non_completed_cases.is_empty() {
+            reasons.push(format!(
+                "{} non-completed case(s)",
+                br.non_completed_cases.len()
+            ));
+        }
+        if reasons.is_empty() {
+            return Err("suite baseline regression gate failed".to_owned());
+        }
+        return Err(format!(
+            "suite baseline regression gate failed: {}",
+            reasons.join("; ")
+        ));
+    }
     if !result.gate_passed {
         return Err("suite regression budget gate failed".to_owned());
     }
@@ -305,6 +407,11 @@ async fn execute_single_trial(
 ) -> Result<CaseTrialResult, String> {
     let trial_dir = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
     let output_file = trial_dir.path().join("triage-report.json");
+    let state_dir = case
+        .state_dir
+        .as_deref()
+        .map(|raw| resolve_local_path(&ctx.suite_dir, raw));
+
     let source_repo = match resolve_trial_source_repo(case, ctx).await {
         Ok(repo) => repo,
         Err(err) => {
@@ -335,7 +442,15 @@ async fn execute_single_trial(
         .as_ref()
         .map_or_else(String::new, |sim| sim.url.clone());
 
-    let spec = build_subject_command(case, trial, ctx, work_repo_dir, &github_url, &output_file);
+    let spec = build_subject_command(
+        case,
+        trial,
+        ctx,
+        work_repo_dir.clone(),
+        state_dir.as_deref(),
+        &github_url,
+        &output_file,
+    );
     let subject_out = run_subject(&spec)
         .await
         .map_err(|e| format!("failed spawning subject: {e}"))?;
@@ -344,6 +459,17 @@ async fn execute_single_trial(
         Some(sim) => Some(sim.shutdown().await?),
         None => None,
     };
+
+    if is_generic_case(case) {
+        let work_dir = work_repo_dir.as_deref().or(state_dir.as_deref());
+        return Ok(score_generic_subject_outcome(
+            case,
+            trial,
+            work_dir,
+            &subject_out,
+            &output_file,
+        ));
+    }
 
     let (report, status_override, error) = decode_subject_outcome(&subject_out, &output_file);
     let judge_cfg = if ctx.system_one.is_some() || ctx.inference.is_some() {
@@ -450,6 +576,7 @@ fn build_subject_command(
     trial: u32,
     ctx: &SharedRunContext,
     work_repo_dir: Option<PathBuf>,
+    state_dir: Option<&Path>,
     github_url: &str,
     output_file: &Path,
 ) -> SubjectCommand {
@@ -457,9 +584,17 @@ fn build_subject_command(
         || case.repo.clone().unwrap_or_default(),
         |p| p.display().to_string(),
     );
+    let state_dir_str = state_dir.map_or_else(String::new, |p| p.display().to_string());
+    let cwd = work_repo_dir.or_else(|| state_dir.filter(|p| p.is_dir()).map(Path::to_path_buf));
+
     let mut env = BTreeMap::new();
     env.insert("CEVAL_CASE_ID".to_owned(), case.id.as_str().to_owned());
     env.insert("CEVAL_REPO_DIR".to_owned(), repo_str);
+    env.insert("CEVAL_STATE_DIR".to_owned(), state_dir_str);
+    env.insert(
+        "CEVAL_INPUT".to_owned(),
+        case.input.clone().unwrap_or_default(),
+    );
     env.insert(
         "CEVAL_BASE_SHA".to_owned(),
         case.base_sha.clone().unwrap_or_default(),
@@ -481,7 +616,7 @@ fn build_subject_command(
             "-c".to_owned(),
             substitute_command_template(&ctx.cmd_template),
         ],
-        cwd: work_repo_dir,
+        cwd,
         env,
         clear_env: false,
         timeout_ms: ctx.timeout_ms,
@@ -489,8 +624,99 @@ fn build_subject_command(
     }
 }
 
+fn parse_generic_trial_payload(output_file: &Path, stdout: &str) -> GenericTrialPayload {
+    if output_file.is_file()
+        && let Ok(bytes) = read_file_bounded(output_file, MAX_REPORT_FILE_BYTES)
+    {
+        if let Ok(mut payload) = serde_json::from_slice::<GenericTrialPayload>(&bytes) {
+            if payload.output.is_none()
+                && payload.text.is_none()
+                && let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                payload.output = Some(raw_val);
+            }
+            return payload;
+        }
+        if let Ok(raw_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            return GenericTrialPayload {
+                output: Some(raw_val),
+                ..GenericTrialPayload::default()
+            };
+        }
+        return GenericTrialPayload {
+            text: Some(String::from_utf8_lossy(&bytes).into_owned()),
+            ..GenericTrialPayload::default()
+        };
+    }
+
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return GenericTrialPayload::default();
+    }
+    if let Ok(payload) = serde_json::from_str::<GenericTrialPayload>(trimmed) {
+        return payload;
+    }
+    if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return GenericTrialPayload {
+            output: Some(raw_val),
+            ..GenericTrialPayload::default()
+        };
+    }
+    GenericTrialPayload {
+        text: Some(trimmed.to_owned()),
+        ..GenericTrialPayload::default()
+    }
+}
+
+fn score_generic_subject_outcome(
+    case: &SuiteCase,
+    trial: u32,
+    work_dir: Option<&Path>,
+    subject_out: &SubjectOutput,
+    output_file: &Path,
+) -> CaseTrialResult {
+    let payload = parse_generic_trial_payload(output_file, &subject_out.stdout);
+    let has_exit_code_assertion = case
+        .assertions
+        .iter()
+        .any(|assertion| matches!(assertion, CaseAssertion::ExitCode { .. }));
+    let status = if subject_out.status == TrialStatus::Timeout {
+        TrialStatus::Timeout
+    } else if has_exit_code_assertion && subject_out.exit_code.is_some() {
+        TrialStatus::Completed
+    } else {
+        subject_out.status
+    };
+    let error = if status.is_completed() {
+        None
+    } else if subject_out.stderr.trim().is_empty() {
+        Some(format!(
+            "subject exited with status {:?} (code {:?})",
+            subject_out.status, subject_out.exit_code
+        ))
+    } else {
+        Some(subject_out.stderr.trim().to_owned())
+    };
+    let observation = collect_assertion_observation(
+        case,
+        work_dir,
+        subject_out.exit_code,
+        &subject_out.stdout,
+        &payload,
+    );
+    score_generic_case(&ScoreGenericCaseParams {
+        case,
+        status,
+        observation: &observation,
+        payload: &payload,
+        trial,
+        latency_ms: subject_out.duration_ms,
+        error,
+    })
+}
+
 fn decode_subject_outcome(
-    subject_out: &eval_drivers::subject::SubjectOutput,
+    subject_out: &SubjectOutput,
     output_file: &Path,
 ) -> (TriageReport, Option<TrialStatus>, Option<String>) {
     if subject_out.status.is_completed() {
@@ -526,6 +752,19 @@ async fn score_failed_trial(
     latency_ms: u64,
     error: String,
 ) -> Result<CaseTrialResult, String> {
+    if is_generic_case(case) {
+        let payload = GenericTrialPayload::default();
+        let observation = collect_assertion_observation(case, None, None, "", &payload);
+        return Ok(score_generic_case(&ScoreGenericCaseParams {
+            case,
+            status,
+            observation: &observation,
+            payload: &payload,
+            trial,
+            latency_ms,
+            error: Some(error),
+        }));
+    }
     let report = empty_triage_report();
     score_triage_case(ScoreTriageCaseParams {
         case,
@@ -542,14 +781,7 @@ async fn score_failed_trial(
 }
 
 fn empty_triage_report() -> TriageReport {
-    TriageReport {
-        blocking: false,
-        outcome: None,
-        summary: None,
-        verification_status: None,
-        failed_analyzers: Vec::new(),
-        findings: Vec::new(),
-    }
+    TriageReport::default()
 }
 
 fn parse_subject_triage_report(output_file: &Path, stdout: &str) -> Result<TriageReport, String> {
@@ -585,9 +817,11 @@ fn substitute_command_template(template: &str) -> String {
         Single,
     }
 
-    const PAIRS: [(&str, &str); 7] = [
+    const PAIRS: [(&str, &str); 9] = [
         ("{case_id}", "CEVAL_CASE_ID"),
         ("{repo}", "CEVAL_REPO_DIR"),
+        ("{state_dir}", "CEVAL_STATE_DIR"),
+        ("{input}", "CEVAL_INPUT"),
         ("{base_sha}", "CEVAL_BASE_SHA"),
         ("{head_sha}", "CEVAL_HEAD_SHA"),
         ("{github_url}", "CEVAL_GITHUB_URL"),
@@ -661,7 +895,11 @@ fn print_suite_summary(result: &SuiteRunResult) {
             / f64::from(u32::try_from(agg.completed_trials).unwrap_or(u32::MAX))
     };
 
-    let has_regression = result.regression.as_ref().is_some_and(|r| !r.passed);
+    let has_regression = result.regression.as_ref().is_some_and(|r| !r.passed)
+        || result
+            .baseline_regression
+            .as_ref()
+            .is_some_and(|r| !r.passed);
     let ship_gate = if has_regression {
         crate::output::render_badge_fail("REGRESSION")
     } else if !result.gate_passed || agg.non_completed_trials > 0 || failed_trials > 0 {
@@ -710,6 +948,15 @@ fn print_suite_summary(result: &SuiteRunResult) {
             ),
         ),
     ];
+    append_suite_optional_rows(&mut rows, result);
+
+    let table = render_suite_case_table(result);
+    let title = format!("Suite Run: {}", result.suite_name);
+    println!("{}", crate::output::render_card(&title, &rows, &[table]));
+}
+
+fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &SuiteRunResult) {
+    let agg = &result.aggregate;
     if agg.trials_per_case > 1
         && let (Some(pk), Some(ppk)) = (agg.mean_pass_at_k, agg.mean_pass_pow_k)
     {
@@ -734,6 +981,29 @@ fn print_suite_summary(result: &SuiteRunResult) {
             ),
         ));
     }
+    if let Some(br) = &result.baseline_regression {
+        let fix_val = if br.expected_fixes_unmet.is_empty() {
+            crate::output::render_badge_pass("PASS")
+        } else {
+            format!(
+                "{}  {}",
+                crate::output::render_badge_fail("FAIL"),
+                br.expected_fixes_unmet.join("; ")
+            )
+        };
+        rows.push(("Expected Fixes", fix_val));
+
+        let budget_val = if br.budget_violations.is_empty() {
+            crate::output::render_badge_pass("PASS")
+        } else {
+            format!(
+                "{}  {}",
+                crate::output::render_badge_fail("FAIL"),
+                br.budget_violations.join("; ")
+            )
+        };
+        rows.push(("Budget Checks", budget_val));
+    }
     if let Some(stats) = &agg.clustered_stats {
         rows.push((
             "Clustered SE",
@@ -748,10 +1018,15 @@ fn print_suite_summary(result: &SuiteRunResult) {
         ));
     }
     rows.push(("Avg Time", format!("{:.0} ms", agg.mean_latency_ms)));
-
-    let table = render_suite_case_table(result);
-    let title = format!("Suite Run: {}", result.suite_name);
-    println!("{}", crate::output::render_card(&title, &rows, &[table]));
+    rows.push((
+        "Avg Tokens",
+        format!(
+            "{:.0} total ({:.0} prompt)",
+            agg.mean_total_tokens, agg.mean_prompt_tokens
+        ),
+    ));
+    rows.push(("Tool Calls", format!("{:.1} / trial", agg.mean_tool_calls)));
+    rows.push(("Refused Tools", agg.total_refused_tool_calls.to_string()));
 }
 
 fn render_suite_case_table(result: &SuiteRunResult) -> String {
@@ -811,6 +1086,10 @@ mod tests {
             substitute_command_template("tool --msg \"say \\\"hi\\\" {case_id}\" --trial {trial}"),
             "tool --msg \"say \\\"hi\\\" ${CEVAL_CASE_ID}\" --trial \"${CEVAL_TRIAL}\""
         );
+        assert_eq!(
+            substitute_command_template("app --state {state_dir} --prompt \"{input}\""),
+            "app --state \"${CEVAL_STATE_DIR}\" --prompt \"${CEVAL_INPUT}\""
+        );
     }
 
     #[tokio::test]
@@ -826,6 +1105,10 @@ mod tests {
             required_citations: Vec::new(),
             golden_findings: Vec::new(),
             cluster_id: None,
+            state_dir: None,
+            input: None,
+            tags: Vec::new(),
+            assertions: Vec::new(),
         };
         let ctx = SharedRunContext {
             suite_dir: PathBuf::from("."),

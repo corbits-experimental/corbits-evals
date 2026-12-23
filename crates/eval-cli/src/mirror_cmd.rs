@@ -1,4 +1,4 @@
-//! `corbits-eval mirror`: dry-run-by-default GitHub `SaaS` mirror planner enforcing
+//! `ceval mirror`: dry-run-by-default GitHub `SaaS` mirror planner enforcing
 //! `--apply --org <sandbox> --confirm-sandbox-org`, `#1..#M` remapping, and `@mention` neutralization.
 
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use eval_drivers::mirror::{MirrorOptions, MirrorPlan, plan_mirror};
 use eval_drivers::store::{atomic_write_file, read_file_bounded};
 use eval_sim::config::load_config_auto;
 
-/// CLI arguments for `corbits-eval mirror`.
+/// CLI arguments for `ceval mirror`.
 #[derive(Debug, Args)]
 pub(crate) struct MirrorArgs {
     /// YAML or JSON emulate seed file to plan mirroring for.
@@ -38,7 +38,7 @@ pub(crate) struct MirrorArgs {
 
 const MAX_MIRROR_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Executes `corbits-eval mirror`.
+/// Executes `ceval mirror`.
 ///
 /// # Errors
 /// Returns an error if config loading fails or apply safety guards reject the request.

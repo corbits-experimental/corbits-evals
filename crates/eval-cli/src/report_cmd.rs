@@ -1,23 +1,26 @@
-//! `corbits-eval report`: generates a self-contained single-file monochrome Apple/shadcn
+//! `ceval report`: generates a self-contained single-file monochrome Apple/shadcn
 //! offline HTML diff and Evaluation Waterfall viewer (zero CDN, zero web server).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use clap::Args;
 use eval_core::grade::TriageVerdict;
 use eval_core::keys::{RunId, StepSeq};
 use eval_core::protocol::{LogEntry, LogEvent, LogStore, RunLog, RunState, replay};
-use eval_core::suite::{SuiteCaseSummary, SuiteRunResult};
+use eval_core::suite::{CaseTrialResult, SuiteCaseSummary, SuiteRunResult};
 use eval_core::waterfall::{ForkMode, RunDiff, TurnDiffOp, diff_runs};
+use eval_drivers::inference::load_image_data_url;
 use eval_drivers::store::{
     DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_ENTRIES, FsLogStore, atomic_write_file,
     read_file_bounded, read_jsonl_bounded,
 };
 use eval_drivers::suite::MAX_SUITE_FILE_BYTES;
 
-/// CLI arguments for `corbits-eval report`.
+const MAX_ARTIFACTS_PER_SIDE: usize = 2;
+
+/// CLI arguments for `ceval report`.
 #[derive(Debug, Args)]
 pub(crate) struct ReportArgs {
     /// Base run ID (with `--store`) or direct path to a `.jsonl` run file.
@@ -87,10 +90,18 @@ code, .mono { font-family: 'SF Mono', ui-monospace, monospace; font-size: 12px; 
 .op-row-insert { background: var(--add-bg); }
 .op-row-delete { background: var(--del-bg); }
 .svg-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); padding: 12px; }
-@media (max-width: 640px) { main { padding: 20px 14px 40px; } }
+.artifact-case { border-top: 1px solid var(--border); padding-top: 16px; margin-top: 16px; }
+.artifact-case:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+.artifact-case h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+.artifact-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.artifact-col-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 8px; }
+.artifact-fig { margin: 0 0 10px; }
+.artifact-img { width: 100%; height: auto; display: block; border: 1px solid var(--border); border-radius: 8px; background: var(--subtle); }
+.artifact-caption { font-size: 11px; color: var(--muted); margin-top: 4px; font-family: 'SF Mono', ui-monospace, monospace; word-break: break-all; }
+@media (max-width: 640px) { main { padding: 20px 14px 40px; } .artifact-grid { grid-template-columns: 1fr; } }
 ";
 
-/// Executes `corbits-eval report`.
+/// Executes `ceval report`.
 ///
 /// # Errors
 /// Returns an error if loading, replaying, diffing, or writing the HTML file fails.
@@ -114,7 +125,9 @@ pub(crate) fn run(args: &ReportArgs) -> Result<(), String> {
             .map_err(|e| format!("failed to parse --suite-base {}: {e}", base_path.display()))?;
         let cand_suite: SuiteRunResult = serde_json::from_slice(&cand_bytes)
             .map_err(|e| format!("failed to parse --suite-cand {}: {e}", cand_path.display()))?;
-        let html = render_suite_ab_html(&base_suite, &cand_suite);
+        let base_dir = suite_parent_dir(base_path);
+        let cand_dir = suite_parent_dir(cand_path);
+        let html = render_suite_ab_html(&base_suite, &cand_suite, &base_dir, &cand_dir);
         atomic_write_file(&args.out, html.as_bytes()).map_err(|e| e.to_string())?;
         println!(
             "Wrote offline suite A/B diff report: {} ({} bytes)",
@@ -151,7 +164,7 @@ pub(crate) fn run(args: &ReportArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn load_run_log(target: &str, store_root: Option<&Path>) -> Result<RunLog, String> {
+pub(crate) fn load_run_log(target: &str, store_root: Option<&Path>) -> Result<RunLog, String> {
     let candidate_path = Path::new(target);
     if candidate_path.is_file() {
         let entries = read_jsonl_bounded(
@@ -209,7 +222,7 @@ fn render_offline_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Corbits Eval Waterfall — {base_id} vs {fork_id}</title>
+<title>Corbits Evals Waterfall — {base_id} vs {fork_id}</title>
 <style>{css}</style>
 </head>
 <body>
@@ -505,22 +518,25 @@ const fn short_event_label(event: &LogEvent) -> &'static str {
     }
 }
 
-fn render_suite_ab_html(base: &SuiteRunResult, cand: &SuiteRunResult) -> String {
-    let ba = &base.aggregate;
-    let ca = &cand.aggregate;
-
+fn render_suite_ab_kpi_cards(
+    ba: &eval_core::suite::SuiteAggregate,
+    ca: &eval_core::suite::SuiteAggregate,
+) -> String {
     let f1_delta = ca.f1 - ba.f1;
     let prec_delta = ca.precision - ba.precision;
     let rec_delta = ca.recall - ba.recall;
     let false_alarm_delta = (ca.clean_pr_false_alarm_rate - ba.clean_pr_false_alarm_rate) * 100.0;
     let lat_delta = ca.mean_latency_ms - ba.mean_latency_ms;
+    let tok_delta = ca.mean_total_tokens - ba.mean_total_tokens;
+    let tool_delta = ca.mean_tool_calls - ba.mean_tool_calls;
+    let refused_delta = signed_delta(ba.total_refused_tool_calls, ca.total_refused_tool_calls);
     let nc_delta = i64::try_from(ca.non_completed_trials).unwrap_or(i64::MAX)
         - i64::try_from(ba.non_completed_trials).unwrap_or(i64::MAX);
 
     let pass_at_k_card = format_opt_metric_card("pass@k", ba.mean_pass_at_k, ca.mean_pass_at_k);
     let pass_pow_k_card = format_opt_metric_card("pass^k", ba.mean_pass_pow_k, ca.mean_pass_pow_k);
 
-    let kpi_cards = format!(
+    format!(
         concat!(
             r#"<div class="card"><div class="kpi-label">F1 Score</div><div class="kpi-value">{bf1:.4} &rarr; {cf1:.4}</div><div class="kpi-sub">delta {df1:+.4}</div></div>"#,
             r#"<div class="card"><div class="kpi-label">Precision / Recall</div><div class="kpi-value">{bp:.3}/{br:.3} &rarr; {cp:.3}/{cr:.3}</div><div class="kpi-sub">P {dp:+.4} · R {dr:+.4}</div></div>"#,
@@ -528,6 +544,9 @@ fn render_suite_ab_html(base: &SuiteRunResult, cand: &SuiteRunResult) -> String 
             "{pass_pow_k_card}",
             r#"<div class="card"><div class="kpi-label">Clean-PR False Alarm</div><div class="kpi-value">{bfa:.1}% &rarr; {cfa:.1}%</div><div class="kpi-sub">delta {dfa:+.2}pp ({bfa_n}/{bclean} &rarr; {cfa_n}/{cclean})</div></div>"#,
             r#"<div class="card"><div class="kpi-label">Mean Wall Latency</div><div class="kpi-value">{blat:.1}ms &rarr; {clat:.1}ms</div><div class="kpi-sub">delta {dlat:+.1} ms</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Mean Tokens</div><div class="kpi-value">{btok:.0} &rarr; {ctok:.0}</div><div class="kpi-sub">delta {dtok:+.0} (prompt {bptok:.0} &rarr; {cptok:.0})</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Tool Calls</div><div class="kpi-value">{btools:.1} &rarr; {ctools:.1}</div><div class="kpi-sub">delta {dtools:+.1} / trial</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Refused Tools</div><div class="kpi-value">{bref} &rarr; {cref}</div><div class="kpi-sub">delta {dref:+}</div></div>"#,
             r#"<div class="card"><div class="kpi-label">Non-Completed Trials</div><div class="kpi-value">{bnc} &rarr; {cnc}</div><div class="kpi-sub">delta {dnc:+} (fail-closed)</div></div>"#
         ),
         bf1 = ba.f1,
@@ -551,12 +570,35 @@ fn render_suite_ab_html(base: &SuiteRunResult, cand: &SuiteRunResult) -> String 
         blat = ba.mean_latency_ms,
         clat = ca.mean_latency_ms,
         dlat = lat_delta,
+        btok = ba.mean_total_tokens,
+        ctok = ca.mean_total_tokens,
+        dtok = tok_delta,
+        bptok = ba.mean_prompt_tokens,
+        cptok = ca.mean_prompt_tokens,
+        btools = ba.mean_tool_calls,
+        ctools = ca.mean_tool_calls,
+        dtools = tool_delta,
+        bref = ba.total_refused_tool_calls,
+        cref = ca.total_refused_tool_calls,
+        dref = refused_delta,
         bnc = ba.non_completed_trials,
         cnc = ca.non_completed_trials,
         dnc = nc_delta,
-    );
+    )
+}
 
+fn render_suite_ab_html(
+    base: &SuiteRunResult,
+    cand: &SuiteRunResult,
+    base_dir: &Path,
+    cand_dir: &Path,
+) -> String {
+    let ba = &base.aggregate;
+    let ca = &cand.aggregate;
+    let kpi_cards = render_suite_ab_kpi_cards(ba, ca);
     let case_rows = render_suite_case_diff_rows(&base.cases, &cand.cases);
+    let gallery_section =
+        render_artifact_gallery_section(&base.trials, &cand.trials, base_dir, cand_dir);
 
     format!(
         r#"<!DOCTYPE html>
@@ -564,7 +606,7 @@ fn render_suite_ab_html(base: &SuiteRunResult, cand: &SuiteRunResult) -> String 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Corbits Eval Suite A/B Diff — {base_name} vs {cand_name}</title>
+<title>Corbits Evals Suite A/B Diff — {base_name} vs {cand_name}</title>
 <style>{css}</style>
 </head>
 <body>
@@ -589,14 +631,16 @@ fn render_suite_ab_html(base: &SuiteRunResult, cand: &SuiteRunResult) -> String 
           <th>Case</th>
           <th>TP / FP / FN Delta</th>
           <th>Verdict</th>
-          <th>Gate 1</th>
+          <th>Checks</th>
           <th>Trial Stability</th>
+          <th>Tokens / Tools</th>
           <th>Latency</th>
         </tr>
       </thead>
       <tbody>{case_rows}</tbody>
     </table>
   </section>
+  {gallery_section}
 </main>
 </body>
 </html>
@@ -635,7 +679,7 @@ fn render_suite_case_diff_rows(
     let all_ids: BTreeSet<&str> = base_map.keys().chain(cand_map.keys()).copied().collect();
 
     if all_ids.is_empty() {
-        return r#"<tr><td colspan="6">No cases in suite results.</td></tr>"#.to_owned();
+        return r#"<tr><td colspan="7">No cases in suite results.</td></tr>"#.to_owned();
     }
 
     let mut out = String::new();
@@ -688,6 +732,15 @@ fn render_suite_case_diff_rows(
             c.map_or(0, |x| x.passed_trials),
             c.map_or(0, |x| x.completed_trials),
         );
+        let tok_tools_cell = format!(
+            "{:.0} &rarr; {:.0} tok · {:.1} &rarr; {:.1} tools (refused {} &rarr; {})",
+            b.map_or(0.0, |x| x.mean_total_tokens),
+            c.map_or(0.0, |x| x.mean_total_tokens),
+            b.map_or(0.0, |x| x.mean_tool_calls),
+            c.map_or(0.0, |x| x.mean_tool_calls),
+            b.map_or(0, |x| x.total_refused_tool_calls),
+            c.map_or(0, |x| x.total_refused_tool_calls),
+        );
         let lat_cell = format!(
             "{:.0}ms &rarr; {:.0}ms",
             b.map_or(0.0, |x| x.mean_latency_ms),
@@ -704,10 +757,135 @@ fn render_suite_case_diff_rows(
 
         let _ = write!(
             out,
-            r#"<tr class="{row_cls}"><td class="mono">{id}</td><td class="mono">{tp_fp_fn}</td><td>{verdict_cell}</td><td>{g1_badge}</td><td class="mono">{stability}</td><td class="mono">{lat_cell}</td></tr>"#,
+            r#"<tr class="{row_cls}"><td class="mono">{id}</td><td class="mono">{tp_fp_fn}</td><td>{verdict_cell}</td><td>{g1_badge}</td><td class="mono">{stability}</td><td class="mono">{tok_tools_cell}</td><td class="mono">{lat_cell}</td></tr>"#,
             id = escape_html(id),
         );
     }
+    out
+}
+
+fn suite_parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn render_artifact_gallery_section(
+    base_trials: &[CaseTrialResult],
+    cand_trials: &[CaseTrialResult],
+    base_dir: &Path,
+    cand_dir: &Path,
+) -> String {
+    let base_map = collect_case_artifact_data_urls(base_trials, base_dir);
+    let cand_map = collect_case_artifact_data_urls(cand_trials, cand_dir);
+    let all_ids: BTreeSet<&str> = base_map
+        .keys()
+        .chain(cand_map.keys())
+        .map(String::as_str)
+        .collect();
+    if all_ids.is_empty() {
+        return String::new();
+    }
+
+    let mut body = String::new();
+    for id in all_ids {
+        let base_imgs = base_map.get(id).map_or(&[][..], Vec::as_slice);
+        let cand_imgs = cand_map.get(id).map_or(&[][..], Vec::as_slice);
+        let base_col = render_artifact_column("Baseline", base_imgs);
+        let cand_col = render_artifact_column("Candidate", cand_imgs);
+        let _ = write!(
+            body,
+            r#"<div class="artifact-case"><h3 class="mono">{id}</h3><div class="artifact-grid">{base_col}{cand_col}</div></div>"#,
+            id = escape_html(id),
+        );
+    }
+
+    format!(r#"<section class="card"><h2>Baseline vs Candidate Artifacts</h2>{body}</section>"#)
+}
+
+fn resolve_confined_artifact_path(canonical_base_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = canonical_base_dir.join(clean);
+    let canonical_candidate = candidate.canonicalize().ok()?;
+    if !canonical_candidate.starts_with(canonical_base_dir) {
+        return None;
+    }
+    Some(canonical_candidate)
+}
+
+fn collect_case_artifact_data_urls(
+    trials: &[CaseTrialResult],
+    base_dir: &Path,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let Ok(canonical_base_dir) = base_dir.canonicalize() else {
+        return BTreeMap::new();
+    };
+    let mut by_case: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut seen: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for trial in trials {
+        if trial.artifacts.is_empty() {
+            continue;
+        }
+        let case_key = trial.case_id.as_str().to_owned();
+        let entry = by_case.entry(case_key.clone()).or_default();
+        let seen_paths = seen.entry(case_key).or_default();
+        for artifact in &trial.artifacts {
+            if entry.len() >= MAX_ARTIFACTS_PER_SIDE {
+                break;
+            }
+            if !seen_paths.insert(artifact.clone()) {
+                continue;
+            }
+            let Some(resolved) = resolve_confined_artifact_path(&canonical_base_dir, artifact)
+            else {
+                continue;
+            };
+            if let Ok(data_url) = load_image_data_url(&resolved) {
+                let label = Path::new(artifact)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(artifact.as_str())
+                    .to_owned();
+                entry.push((label, data_url));
+            }
+        }
+    }
+
+    by_case.retain(|_, imgs| !imgs.is_empty());
+    by_case
+}
+
+fn render_artifact_column(heading: &str, images: &[(String, String)]) -> String {
+    let mut out = format!(r#"<div><div class="artifact-col-label">{heading}</div>"#);
+    if images.is_empty() {
+        out.push_str(r#"<div class="mono">No image artifacts.</div>"#);
+    } else {
+        for (label, data_url) in images {
+            let _ = write!(
+                out,
+                r#"<figure class="artifact-fig"><img class="artifact-img" src="{src}" alt="{alt}"><figcaption class="artifact-caption">{alt}</figcaption></figure>"#,
+                src = escape_html(data_url),
+                alt = escape_html(label),
+            );
+        }
+    }
+    out.push_str("</div>");
     out
 }
 

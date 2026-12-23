@@ -1,6 +1,6 @@
-# ceval
+# Corbits Evals (`ceval`)
 
-`ceval` is a stateless, local-first evaluation engine shipped as a single Rust binary. It runs black-box evaluation suites, deterministic and LLM-judged scoring, GitHub simulation, trace pipelines, and offline HTML diffs with no external database or background daemon.
+Corbits Evals (`ceval`) is a stateless, local-first evaluation engine shipped as a single Rust binary. It runs black-box suites, deterministic checks, LLM-judged scoring, GitHub simulation, trace replays, and offline HTML diffs with no database or daemon.
 
 ## Install & Build
 
@@ -12,45 +12,158 @@ cargo build --release --bin ceval
 
 The binary builds to `target/release/ceval`.
 
-## Quick Start
+## Recipes
 
-Run a suite against any black-box subject command, score reports with fail-closed Gate 1 checks and optional cached Gate 2/3 judging, gate regressions with clustered statistics, and render an offline A/B HTML diff:
+### 1. Evaluate an App or Agent (Generic Cases + Deterministic Checks)
+
+Define cases in `suite.json` with `state_dir`, `input`, `tags`, and deterministic `assertions`. Each trial receives `CEVAL_CASE_ID`, `CEVAL_STATE_DIR`, `CEVAL_INPUT`, `CEVAL_OUTPUT_FILE`, and `CEVAL_TRIAL` in its environment (or via `{state_dir}` and `{input}` placeholders).
+
+```json
+{
+  "name": "checkout-agent",
+  "cases": [
+    {
+      "id": "apply-coupon",
+      "state_dir": "./fixtures/cart-seed",
+      "input": "Apply code SAVE20 and confirm the discounted total.",
+      "tags": ["fast", "checkout"],
+      "assertions": [
+        { "kind": "exit_code", "expected": 0 },
+        { "kind": "file_exists", "path": "receipt.json" },
+        { "kind": "text_contains", "needle": "SAVE20", "target": "stdout" },
+        { "kind": "json_path_eq", "path": "status", "expected": "ok" },
+        { "kind": "tool_called", "tool": "apply_coupon" }
+      ]
+    },
+    {
+      "id": "mobile-checkout-ui",
+      "state_dir": "./fixtures/cart-seed",
+      "input": "Complete checkout on a 390px viewport and save screenshot.png.",
+      "tags": ["browser", "checkout"],
+      "assertions": [
+        { "kind": "exit_code", "expected": 0 },
+        { "kind": "file_exists", "path": "screenshot.png" }
+      ]
+    }
+  ]
+}
+```
+
+Wrap your app in a short adapter script (`eval-app.sh`) that copies fixture state, boots on a free port, runs your agent, records telemetry and screenshots, and cleans up on exit:
 
 ```sh
-# 1. Run a stateless black-box suite (3 trials per case, isolated checkouts)
-ceval run suite.json \
-  --cmd './my-agent --repo "$CEVAL_REPO_DIR" --out "$CEVAL_OUTPUT_FILE"' \
+#!/usr/bin/env bash
+set -euo pipefail
+WORK="$(mktemp -d)"
+cp -R "$CEVAL_STATE_DIR/." "$WORK/"
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')"
+./my-app --state "$WORK" --port "$PORT" &
+APP_PID=$!
+trap 'kill "$APP_PID" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+
+for _ in $(seq 1 30); do
+  curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break
+  sleep 0.2
+done
+
+mkdir -p artifacts
+SHOT="artifacts/${CEVAL_CASE_ID}-t${CEVAL_TRIAL}.png"
+./my-agent --url "http://127.0.0.1:$PORT" --prompt "${PROMPT:-prompts/a.md}" \
+  --input "$CEVAL_INPUT" --screenshot "$SHOT" --out "$CEVAL_OUTPUT_FILE"
+```
+
+Write trial output, telemetry, and relative artifact paths as JSON to `$CEVAL_OUTPUT_FILE`:
+
+```json
+{
+  "output": { "status": "ok", "total": 80 },
+  "text": "Applied SAVE20. New total is $80.",
+  "prompt_tokens": 420,
+  "total_tokens": 580,
+  "tool_calls": 2,
+  "tools_called": ["apply_coupon", "confirm_order"],
+  "refused_tool_calls": [],
+  "artifacts": ["artifacts/mobile-checkout-ui-t1.png"]
+}
+```
+
+Run fast checks during development, run browser checks before release, or compare two prompts side by side:
+
+```sh
+ceval run suite.json --tag fast --cmd './eval-app.sh' --out fast.json
+ceval run suite.json --tag browser --cmd './eval-app.sh' --out browser.json
+
+# Prompt A/B tuning with offline HTML diff (includes token, tool, and screenshot diffs)
+PROMPT=prompts/a.md ceval run suite.json --cmd './eval-app.sh' --trials 3 --out prompt-a.json
+PROMPT=prompts/b.md ceval run suite.json --cmd './eval-app.sh' --trials 3 --out prompt-b.json
+ceval report --suite-base prompt-a.json --suite-cand prompt-b.json --out prompt-diff.html
+```
+
+### 2. Evaluate Code Review & Benchmarks
+
+Remote `repo` URLs (`https://`, `ssh://`, `git@`, `file://`) are shallow-cached as bare repos under `--repo-cache` before per-trial checkout isolation. For internal gateways such as Muse that require a private CA or HTTP Basic auth, set `CEVAL_CA_CERT` (or `SSL_CERT_FILE`) and pass a `Basic ...` value in the `--judge-api-key-env` variable:
+
+```sh
+export CEVAL_CA_CERT=/etc/ssl/certs/internal-ca.pem
+export MUSE_AUTH="Basic $(printf '%s:%s' "$MUSE_USER" "$MUSE_TOKEN" | base64)"
+
+ceval run review-suite.json \
+  --cmd './my-reviewer --repo "$CEVAL_REPO_DIR" --github "$CEVAL_GITHUB_URL" --out "$CEVAL_OUTPUT_FILE"' \
+  --repo-cache ~/.cache/ceval/repos \
+  --judge-provider openai-responses \
+  --judge-base-url https://muse.internal/v1 \
+  --judge-model gpt-5.2 \
+  --judge-api-key-env MUSE_AUTH \
+  --judge-cache judge-cache.json \
   --trials 3 \
-  --concurrency 4 \
+  --out candidate.json
+```
+
+### 3. Gate Regressions & Resource Budgets
+
+Pass a previous `SuiteRunResult` JSON to `--baseline` to fail closed on pass-rate regressions, verify expected fixes flipped to 100% pass, and enforce latency, token, and tool-call ratio budgets. Both `ceval run` and `ceval bench` accept the exact same baseline file:
+
+```sh
+ceval run suite.json \
+  --cmd './eval-app.sh' \
+  --trials 3 \
+  --baseline baseline.json \
+  --max-miss 0 \
+  --max-drop 0.02 \
+  --expect-fix apply-coupon \
+  --max-latency-ratio 1.5 \
+  --max-tokens-ratio 1.25 \
+  --max-tool-calls-ratio 1.5 \
   --out candidate.json
 
-# 2. Score a report with fail-closed Gate 1 checks and cached Gate 2/3 judging
-ceval score report.json \
-  --case case.json \
-  --judge-provider openai-responses \
-  --judge-api-key-env OPENAI_API_KEY \
-  --judge-cache judge-cache.json \
-  --json
+ceval bench candidate.json --k 3 --baseline baseline.json --max-miss 0 --max-drop 0.02
+```
 
-# 3. Compute pass@k, pass^k, clustered 95% CI, and check a baseline regression budget
-ceval bench candidate.json \
-  --k 3 \
-  --baseline baseline-passed.json \
-  --max-miss 0 \
-  --max-drop 0.02
+### 4. Turn Real Failures into Cases & Replay Step k
 
-# 4. Generate a self-contained offline HTML A/B diff report
-ceval report --suite-base base.json --suite-cand candidate.json --out diff.html
+Ingest a production trace, extract step `k` into a reusable `SuiteCase` stub, then fork or sweep parameters from that exact step without re-running the prefix:
+
+```sh
+# 1. Ingest a trace (OTLP/JSON, PostHog $ai_*, Claude Code, Codex, or AGY)
+ceval ingest trace.json --store .ceval --run-id prod-fail-1
+
+# 2. Capture prompt and event context up to step 8 as a SuiteCase JSON stub
+ceval capture prod-fail-1 --store .ceval --step 8 --case-id prod-fail-s8 --out case-s8.json
+
+# 3. Replay from step 8 with a new prompt or sweep models and temperatures
+ceval fork --store .ceval --run prod-fail-1 --step 8 --mode projected --system-prompt "Check edge cases."
+ceval sweep --store .ceval --run prod-fail-1 --step 8 --model gpt-5.2 --model gemini-2.5-pro --temperature 0.0 --temperature 0.4 --blend pareto
 ```
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `run` | Runs a stateless single-shot evaluation suite against an opaque black-box command. |
+| `run` | Runs a stateless evaluation suite against any black-box command with tag filters and regression/budget gates. |
 | `score` | Scores run logs, Triage JSON reports, Martian 50 evaluations, or Gate 2/3 judge pairs. |
 | `bench` | Computes `pass@k`, `pass^k`, clustered standard errors, and regression gates with fail-closed trial isolation. |
-| `report` | Generates a self-contained offline HTML report for suite A/B diffs or run waterfalls. |
+| `capture` | Extracts prompt and event context up to step `k` from a run log into a `SuiteCase` JSON stub. |
+| `report` | Generates a self-contained offline HTML report for suite A/B diffs (with artifacts) or run waterfalls. |
 | `emulate` | Serves the pure-Rust GitHub simulator over localhost HTTP with `/_emulate/*` control routes. |
 | `fork` | Forks a recorded run from step `k` with verified prefix replay and two-layer diffing. |
 | `sweep` | Runs a bounded concurrent parameter sweep from a prefix step with optional result blending. |
@@ -63,45 +176,9 @@ ceval report --suite-base base.json --suite-cand candidate.json --out diff.html
 | `mirror` | Plans a dry-run-by-default GitHub sandbox mirror with issue remapping and mention neutralization. |
 | `mcp` | Starts the read-only JSON-RPC 2.0 stdio MCP server confined to a store root. |
 
-## Suite Format
-
-`ceval run` accepts JSON or TOML suite manifests (`SuiteManifest`). Remote `repo` URLs (`https://`, `ssh://`, `git@`, `file://`) are shallow-cached as bare repos under `--repo-cache` (default `$TMPDIR/ceval-repo-cache`) before per-trial isolation. Each trial receives `CEVAL_CASE_ID`, `CEVAL_REPO_DIR`, `CEVAL_BASE_SHA`, `CEVAL_HEAD_SHA`, `CEVAL_GITHUB_URL`, `CEVAL_OUTPUT_FILE`, and `CEVAL_TRIAL` in its environment.
-
-```json
-{
-  "name": "auth-review-smoke",
-  "cases": [
-    {
-      "id": "auth-sig-check",
-      "repo": "./fixtures/auth-repo",
-      "base_sha": "HEAD~1",
-      "head_sha": "HEAD",
-      "expected_verdict": "request_changes",
-      "cluster_id": "auth-repo",
-      "golden_findings": [
-        {
-          "id": "missing-sig-verify",
-          "file": "src/auth.rs",
-          "line": 42,
-          "severity": "high",
-          "description": "Missing token signature verification"
-        }
-      ]
-    },
-    {
-      "id": "clean-refactor",
-      "repo": "./fixtures/auth-repo",
-      "clean_pr": true,
-      "expected_verdict": "approve",
-      "cluster_id": "auth-repo"
-    }
-  ]
-}
-```
-
 ## Output & Automation
 
-- Interactive terminals render styled tables and cards.
+- Interactive terminals render styled cards and aligned tables.
 - Piped stdout and stderr switch to compact TOON output automatically.
 - Pass `--json` on supported commands for machine-readable JSON output and structured errors.
 - Run `ceval --llms` for a compact command reference or `ceval --schema` for the full CLI JSON schema.
@@ -109,21 +186,21 @@ ceval report --suite-base base.json --suite-cand candidate.json --out diff.html
 
 ## Workspace Architecture
 
-The workspace is a four-crate directed acyclic graph enforced by `crates/eval-cli/tests/workspace_boundaries.rs`:
+A four-crate directed acyclic graph enforced by `crates/eval-cli/tests/workspace_boundaries.rs`:
 
 ```text
 eval-core (L0, WASM-clean) -> eval-sim (L1, WASM-clean) -> eval-drivers (L2) -> eval-cli (L3)
 ```
 
-- `eval-core` (L0, WASM-clean): Append-only event log, deterministic state replay, Gate 1 checks, suite scoring, `pass@k` and `pass^k` statistics, prefix replay, trace ingestion, redaction, labeling, blending, Harbor parsing, and `ceval1_` tokens.
+- `eval-core` (L0, WASM-clean): Append-only event log, deterministic replay, Gate 1 and generic assertions, baseline policy gating, `pass@k` and `pass^k`, prefix replay, trace ingestion, redaction, labeling, blending, Harbor parsing, and `ceval1_` tokens.
 - `eval-sim` (L1, WASM-clean): Pure-Rust GitHub HTTP simulator with `emulate` YAML/JSON config loading, unified diff serving, pagination, temporal cutoffs, and canonical state hashing.
-- `eval-drivers` (L2): Host I/O for atomic JSONL and content-addressed stores, isolated git checkouts, black-box subprocess execution, Gate 2 System One and Gate 3 multi-provider inference with locked pair caching, Harbor execution, and mirror planning.
-- `eval-cli` (L3): The `ceval` binary wiring all 15 subcommands, terminal and JSON formatting, offline HTML report generation, and stdio MCP transport.
+- `eval-drivers` (L2): Host I/O for atomic JSONL and content-addressed stores, bare-repo caching and isolated git checkouts, subprocess execution, Gate 2 System One and Gate 3 multi-provider inference with locked pair caching, Harbor execution, and mirror planning.
+- `eval-cli` (L3): The `ceval` binary wiring all 16 subcommands, terminal and JSON formatting, offline HTML report generation, and stdio MCP transport.
 
 ## Development
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```

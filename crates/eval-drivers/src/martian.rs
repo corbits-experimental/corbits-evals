@@ -53,21 +53,31 @@ pub struct TriageReportFinding {
     pub confidence_bps: Option<u32>,
 }
 
+/// Optional metrics block emitted by Triage reports (`metrics` JSON object).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TriageMetricsPayload {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub executed_commands: u32,
+}
+
 /// Parsed Triage review JSON report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TriageReport {
-    #[serde(default)]
     pub blocking: bool,
-    #[serde(default)]
     pub outcome: Option<String>,
-    #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
     pub verification_status: Option<String>,
-    #[serde(default)]
     pub failed_analyzers: Vec<serde_json::Value>,
-    #[serde(default)]
     pub findings: Vec<TriageReportFinding>,
+    pub metrics: Option<TriageMetricsPayload>,
+    pub prompt_tokens: u64,
+    pub total_tokens: u64,
+    pub tool_calls: u32,
+    pub refused_tool_calls: Vec<String>,
+    pub artifacts: Vec<String>,
 }
 
 /// Matched golden-candidate pair recorded by the Martian GPT-5.2 judge.
@@ -229,6 +239,35 @@ struct MartianToolAccumulator {
 pub const DEFAULT_MAX_REPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 impl TriageReport {
+    /// Returns effective prompt tokens from top-level field or `metrics.prompt_tokens`.
+    #[must_use]
+    pub fn effective_prompt_tokens(&self) -> u64 {
+        if self.prompt_tokens > 0 {
+            return self.prompt_tokens;
+        }
+        self.metrics.as_ref().map_or(0, |m| m.prompt_tokens)
+    }
+
+    /// Returns effective total tokens from top-level field or `metrics` sum.
+    #[must_use]
+    pub fn effective_total_tokens(&self) -> u64 {
+        if self.total_tokens > 0 {
+            return self.total_tokens;
+        }
+        self.metrics
+            .as_ref()
+            .map_or(0, |m| m.prompt_tokens.saturating_add(m.completion_tokens))
+    }
+
+    /// Returns effective tool call count from top-level field or `metrics.executed_commands`.
+    #[must_use]
+    pub fn effective_tool_calls(&self) -> u32 {
+        if self.tool_calls > 0 {
+            return self.tool_calls;
+        }
+        self.metrics.as_ref().map_or(0, |m| m.executed_commands)
+    }
+
     /// Converts Triage findings into canonical `eval_core::grade::Finding` records.
     #[must_use]
     pub fn to_core_findings(&self) -> Vec<Finding> {

@@ -1,4 +1,4 @@
-//! `corbits-eval import-harbor`: imports a Harbor `schema_version = "1.4"` task directory
+//! `ceval import-harbor`: imports a Harbor `schema_version = "1.4"` task directory
 //! into a Corbits Eval `CaseSpec` and optionally runs its verifier locally.
 
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use eval_drivers::harbor::{
 use eval_drivers::store::atomic_write_file;
 use serde::Serialize;
 
-/// CLI arguments for `corbits-eval import-harbor`.
+/// CLI arguments for `ceval import-harbor`.
 #[derive(Debug, Args)]
 pub(crate) struct ImportHarborArgs {
     /// Path to the Harbor task directory containing `task.toml`, `instruction.md`, and `tests/test.sh`.
@@ -36,7 +36,7 @@ struct ImportHarborOutput {
     verification: Option<HarborVerificationResult>,
 }
 
-/// Executes `corbits-eval import-harbor`.
+/// Executes `ceval import-harbor`.
 ///
 /// # Errors
 /// Returns an error if importing, writing `--out`, or running the verifier fails.

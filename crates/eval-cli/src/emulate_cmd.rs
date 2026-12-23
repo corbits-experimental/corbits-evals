@@ -1,4 +1,4 @@
-//! `corbits-eval emulate`: mounts `eval_sim::GitHubSim` on localhost via `axum`
+//! `ceval emulate`: mounts `eval_sim::GitHubSim` on localhost via `axum`
 //! with full `vercel-labs/emulate` flag compatibility and `/_emulate/*` control plane.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use eval_sim::config::{EmulateConfig, PullSeed, RepoSeed, load_config_auto};
 use eval_sim::github::{GitHubSim, HttpMethod, SimRequest};
 use tokio::net::TcpListener;
 
-/// CLI arguments for `corbits-eval emulate`.
+/// CLI arguments for `ceval emulate`.
 #[derive(Debug, Args)]
 pub(crate) struct EmulateArgs {
     /// Target emulated service (currently `github`).
@@ -70,7 +70,7 @@ struct AppState {
 const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Executes `corbits-eval emulate`.
+/// Executes `ceval emulate`.
 ///
 /// # Errors
 /// Returns an error if configuration loading, diff injection, or TCP binding fails.
@@ -146,7 +146,7 @@ pub(crate) async fn run(args: EmulateArgs) -> Result<(), String> {
         println!("{banner}");
     } else {
         println!(
-            "corbits-eval emulate [github] listening on {url} (startup {startup_ms:.2}ms, state_hash={state_hash})"
+            "ceval emulate [github] listening on {url} (startup {startup_ms:.2}ms, state_hash={state_hash})"
         );
     }
     let _ = std::io::stdout().flush();
@@ -325,7 +325,7 @@ fn inject_diff_files(
         name: Some(name),
         number: Some(pr_number),
         title: format!("Diff {base_ref}..{head_ref}"),
-        body: "Precomputed real git diff injected by corbits-eval emulate.".to_owned(),
+        body: "Precomputed real git diff injected by ceval emulate.".to_owned(),
         state: "open".to_owned(),
         draft: false,
         user: Some("admin".to_owned()),

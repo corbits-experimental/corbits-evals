@@ -739,6 +739,7 @@ fn build_live_request(entries: &[LogEntry], overrides: &[Override]) -> Inference
             top_p: None,
             top_k: None,
             max_tokens: Some(512),
+            images: Vec::new(),
             metadata: BTreeMap::new(),
         }
     };
@@ -1109,6 +1110,7 @@ mod tests {
             top_p: None,
             top_k: None,
             max_tokens: Some(512),
+            images: Vec::new(),
             metadata: BTreeMap::new(),
         };
 

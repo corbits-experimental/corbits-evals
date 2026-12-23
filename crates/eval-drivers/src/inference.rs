@@ -26,6 +26,8 @@ pub enum InferenceDriverError {
     HttpClient(String),
     #[error("custom CA certificate failed: {0}")]
     CaCert(String),
+    #[error("image load failed: {0}")]
+    Image(String),
 }
 
 /// Supported Gate 3 provider wire protocols implementing Corbits Core `inference.complete`.
@@ -65,8 +67,13 @@ pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Maximum custom CA PEM bundle size accepted when configuring TLS (1 MiB).
 pub const MAX_CA_CERT_BYTES: usize = 1024 * 1024;
 
+/// Maximum image file size accepted for multimodal vision requests (10 MiB).
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
 /// Maximum HTTP response body size accepted from an inference provider (16 MiB).
 pub const MAX_INFERENCE_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 impl ProviderConfig {
     /// Creates a provider configuration with sensible defaults.
@@ -296,6 +303,147 @@ async fn read_response_capped(
     Ok(out)
 }
 
+/// Loads a PNG, JPEG, or WebP image from disk (bounded to [`MAX_IMAGE_BYTES`]) and
+/// encodes it as a `data:image/<mime>;base64,...` data URL.
+///
+/// # Errors
+/// Returns [`InferenceDriverError::Image`] if the file cannot be read, is empty,
+/// exceeds [`MAX_IMAGE_BYTES`], or has an unsupported image format.
+pub fn load_image_data_url(path: &Path) -> Result<String, InferenceDriverError> {
+    let file = File::open(path).map_err(|err| {
+        InferenceDriverError::Image(format!("cannot open {}: {err}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        InferenceDriverError::Image(format!("cannot stat {}: {err}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(InferenceDriverError::Image(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let limit = u64::try_from(MAX_IMAGE_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf).map_err(|err| {
+        InferenceDriverError::Image(format!("cannot read {}: {err}", path.display()))
+    })?;
+    if buf.is_empty() {
+        return Err(InferenceDriverError::Image(format!(
+            "{} is empty",
+            path.display()
+        )));
+    }
+    if buf.len() > MAX_IMAGE_BYTES {
+        return Err(InferenceDriverError::Image(format!(
+            "{} exceeds {MAX_IMAGE_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let mime = detect_image_mime(&buf).ok_or_else(|| {
+        InferenceDriverError::Image(format!(
+            "unsupported image format for {} (expected PNG, JPEG, or WebP)",
+            path.display()
+        ))
+    })?;
+    let encoded = encode_base64(&buf);
+    Ok(format!("data:{mime};base64,{encoded}"))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && bytes.get(0..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    if mime.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some((mime, data))
+}
+
+fn anthropic_image_block(img: &str) -> Value {
+    if let Some((mime, data)) = parse_data_url(img) {
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": data,
+            }
+        });
+    }
+    json!({
+        "type": "image",
+        "source": {
+            "type": "url",
+            "url": img,
+        }
+    })
+}
+
+fn google_image_part(img: &str) -> Value {
+    if let Some((mime, data)) = parse_data_url(img) {
+        return json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": data,
+            }
+        });
+    }
+    json!({
+        "fileData": {
+            "fileUri": img,
+        }
+    })
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
+    for chunk in input.chunks(3) {
+        match *chunk {
+            [b0, b1, b2] => {
+                push_b64(&mut out, usize::from(b0 >> 2));
+                push_b64(&mut out, usize::from(((b0 & 0x03) << 4) | (b1 >> 4)));
+                push_b64(&mut out, usize::from(((b1 & 0x0F) << 2) | (b2 >> 6)));
+                push_b64(&mut out, usize::from(b2 & 0x3F));
+            }
+            [b0, b1] => {
+                push_b64(&mut out, usize::from(b0 >> 2));
+                push_b64(&mut out, usize::from(((b0 & 0x03) << 4) | (b1 >> 4)));
+                push_b64(&mut out, usize::from((b1 & 0x0F) << 2));
+                out.push('=');
+            }
+            [b0] => {
+                push_b64(&mut out, usize::from(b0 >> 2));
+                push_b64(&mut out, usize::from((b0 & 0x03) << 4));
+                out.push('=');
+                out.push('=');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_b64(out: &mut String, idx: usize) {
+    if let Some(&byte) = BASE64_TABLE.get(idx) {
+        out.push(char::from(byte));
+    }
+}
+
 /// Formats an `Authorization` header value, preserving `Basic ...` verbatim and
 /// prefixing `Bearer ` for standard API keys.
 #[must_use]
@@ -372,9 +520,48 @@ fn apply_provider_auth(
     }
 }
 
+fn last_user_image_target(req: &InferenceRequest) -> Option<usize> {
+    if req.images.is_empty() {
+        return None;
+    }
+    req.messages
+        .iter()
+        .rposition(|m| m.role == InferenceRole::User)
+}
+
+fn openai_responses_user_content(text: &str, images: &[String]) -> Value {
+    let mut parts = vec![json!({
+        "type": "input_text",
+        "text": text,
+    })];
+    for img in images {
+        parts.push(json!({
+            "type": "input_image",
+            "image_url": img,
+        }));
+    }
+    Value::Array(parts)
+}
+
+fn openai_chat_user_content(text: &str, images: &[String]) -> Value {
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": text,
+    })];
+    for img in images {
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": img },
+        }));
+    }
+    Value::Array(parts)
+}
+
 fn build_openai_responses_payload(req: &InferenceRequest) -> Value {
+    let last_user_idx = last_user_image_target(req);
+    let mut images_attached = false;
     let mut input: Vec<Value> = Vec::new();
-    for msg in &req.messages {
+    for (idx, msg) in req.messages.iter().enumerate() {
         let mut texts: Vec<&str> = Vec::new();
         let mut tool_items: Vec<Value> = Vec::new();
         for part in &msg.content {
@@ -412,12 +599,23 @@ fn build_openai_responses_payload(req: &InferenceRequest) -> Value {
                 InferenceRole::Tool => "user",
                 other => role_str(other),
             };
-            input.push(json!({
-                "role": role,
-                "content": texts.join("\n"),
-            }));
+            let content = if last_user_idx == Some(idx) {
+                images_attached = true;
+                openai_responses_user_content(&texts.join("\n"), &req.images)
+            } else {
+                Value::String(texts.join("\n"))
+            };
+            input.push(json!({ "role": role, "content": content }));
         }
         input.extend(tool_items);
+    }
+    if !req.images.is_empty() && !images_attached {
+        let parts: Vec<Value> = req
+            .images
+            .iter()
+            .map(|img| json!({ "type": "input_image", "image_url": img }))
+            .collect();
+        input.push(json!({ "role": "user", "content": parts }));
     }
 
     let mut map = serde_json::Map::new();
@@ -454,15 +652,18 @@ fn build_openai_responses_payload(req: &InferenceRequest) -> Value {
 }
 
 fn build_google_genai_payload(req: &InferenceRequest) -> Value {
-    let contents: Vec<Value> = req
+    let last_user_idx = last_user_image_target(req);
+    let mut images_attached = false;
+    let mut contents: Vec<Value> = req
         .messages
         .iter()
-        .map(|msg| {
+        .enumerate()
+        .map(|(idx, msg)| {
             let role = match msg.role {
                 InferenceRole::Assistant => "model",
                 InferenceRole::System | InferenceRole::User | InferenceRole::Tool => "user",
             };
-            let parts: Vec<Value> = msg
+            let mut parts: Vec<Value> = msg
                 .content
                 .iter()
                 .map(|part| match part {
@@ -475,9 +676,23 @@ fn build_google_genai_payload(req: &InferenceRequest) -> Value {
                     }
                 })
                 .collect();
+            if last_user_idx == Some(idx) {
+                images_attached = true;
+                for img in &req.images {
+                    parts.push(google_image_part(img));
+                }
+            }
             json!({ "role": role, "parts": parts })
         })
         .collect();
+    if !req.images.is_empty() && !images_attached {
+        let parts: Vec<Value> = req
+            .images
+            .iter()
+            .map(|img| google_image_part(img))
+            .collect();
+        contents.push(json!({ "role": "user", "parts": parts }));
+    }
 
     let mut map = serde_json::Map::new();
     map.insert("contents".to_owned(), Value::Array(contents));
@@ -524,15 +739,18 @@ fn build_google_genai_payload(req: &InferenceRequest) -> Value {
 }
 
 fn build_anthropic_messages_payload(req: &InferenceRequest) -> Value {
-    let messages: Vec<Value> = req
+    let last_user_idx = last_user_image_target(req);
+    let mut images_attached = false;
+    let mut messages: Vec<Value> = req
         .messages
         .iter()
-        .map(|msg| {
+        .enumerate()
+        .map(|(idx, msg)| {
             let role = match msg.role {
                 InferenceRole::Assistant => "assistant",
                 InferenceRole::System | InferenceRole::User | InferenceRole::Tool => "user",
             };
-            let blocks: Vec<Value> = msg
+            let mut blocks: Vec<Value> = msg
                 .content
                 .iter()
                 .map(|part| match part {
@@ -557,9 +775,23 @@ fn build_anthropic_messages_payload(req: &InferenceRequest) -> Value {
                     }),
                 })
                 .collect();
+            if last_user_idx == Some(idx) {
+                images_attached = true;
+                for img in &req.images {
+                    blocks.push(anthropic_image_block(img));
+                }
+            }
             json!({ "role": role, "content": blocks })
         })
         .collect();
+    if !req.images.is_empty() && !images_attached {
+        let blocks: Vec<Value> = req
+            .images
+            .iter()
+            .map(|img| anthropic_image_block(img))
+            .collect();
+        messages.push(json!({ "role": "user", "content": blocks }));
+    }
 
     let mut map = serde_json::Map::new();
     map.insert("model".to_owned(), json!(req.model));
@@ -598,11 +830,13 @@ fn build_anthropic_messages_payload(req: &InferenceRequest) -> Value {
 }
 
 fn build_openai_chat_payload(req: &InferenceRequest) -> Value {
+    let last_user_idx = last_user_image_target(req);
+    let mut images_attached = false;
     let mut messages = Vec::new();
     if let Some(sys) = &req.system {
         messages.push(json!({ "role": "system", "content": sys }));
     }
-    for msg in &req.messages {
+    for (idx, msg) in req.messages.iter().enumerate() {
         let mut texts: Vec<&str> = Vec::new();
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut tool_results: Vec<(&str, &str, &str)> = Vec::new();
@@ -620,10 +854,7 @@ fn build_openai_chat_payload(req: &InferenceRequest) -> Value {
                     tool_calls.push(json!({
                         "id": id,
                         "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": args_str,
-                        }
+                        "function": { "name": name, "arguments": args_str }
                     }));
                 }
                 InferenceContentPart::ToolResult {
@@ -649,10 +880,13 @@ fn build_openai_chat_payload(req: &InferenceRequest) -> Value {
                 "tool_calls": tool_calls,
             }));
         } else if !texts.is_empty() || tool_results.is_empty() {
-            messages.push(json!({
-                "role": role_str(msg.role),
-                "content": texts.join("\n"),
-            }));
+            let content = if last_user_idx == Some(idx) {
+                images_attached = true;
+                openai_chat_user_content(&texts.join("\n"), &req.images)
+            } else {
+                Value::String(texts.join("\n"))
+            };
+            messages.push(json!({ "role": role_str(msg.role), "content": content }));
         }
 
         for (tool_call_id, name, content) in tool_results {
@@ -664,6 +898,18 @@ fn build_openai_chat_payload(req: &InferenceRequest) -> Value {
             }));
         }
     }
+    if !req.images.is_empty() && !images_attached {
+        let parts: Vec<Value> = req
+            .images
+            .iter()
+            .map(|img| json!({ "type": "image_url", "image_url": { "url": img } }))
+            .collect();
+        messages.push(json!({ "role": "user", "content": parts }));
+    }
+    finalize_openai_chat_payload(req, messages)
+}
+
+fn finalize_openai_chat_payload(req: &InferenceRequest, messages: Vec<Value>) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("model".to_owned(), json!(req.model));
     map.insert("messages".to_owned(), Value::Array(messages));

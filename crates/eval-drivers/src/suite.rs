@@ -3,7 +3,7 @@
 //! Gate 3 (`InferenceClient` + `PairCache`) semantic finding matching.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use eval_core::grade::{Finding, MatchEdge, TrialStatus};
 use eval_core::keys::ContentHash;
@@ -12,11 +12,14 @@ use eval_core::protocol::{
     SystemOneBand, SystemOneQuestion,
 };
 use eval_core::suite::{
-    CaseTrialResult, DEFAULT_LINE_PROXIMITY, GoldenFinding, SuiteCase, SuiteManifest,
-    TriageCaseScoreInput, match_findings_deterministic, score_triage_case_core,
+    AssertionTarget, CaseAssertion, CaseTrialResult, DEFAULT_LINE_PROXIMITY,
+    GenericTrialObservation, GoldenFinding, SuiteCase, SuiteManifest, TriageCaseScoreInput,
+    evaluate_case_assertions, match_findings_deterministic, score_triage_case_core,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::inference::InferenceClient;
+pub use crate::martian::TriageMetricsPayload;
 use crate::martian::TriageReport;
 use crate::pair_cache::{PairCache, PairJudgeEntry};
 use crate::store::read_file_bounded;
@@ -26,6 +29,36 @@ use crate::system_one::{
 
 /// Maximum size of a suite manifest or case file on disk (16 MiB).
 pub const MAX_SUITE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum size of a workspace file read for deterministic assertions (1 MiB).
+pub const MAX_ASSERTION_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Generic subject JSON output payload for assertion scoring and resource telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GenericTrialPayload {
+    pub output: Option<serde_json::Value>,
+    pub text: Option<String>,
+    pub prompt_tokens: u64,
+    pub total_tokens: u64,
+    pub tool_calls: u32,
+    pub tools_called: Vec<String>,
+    pub refused_tool_calls: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub metrics: Option<TriageMetricsPayload>,
+}
+
+/// Parameters for [`score_generic_case`].
+#[derive(Debug, Clone)]
+pub struct ScoreGenericCaseParams<'a> {
+    pub case: &'a SuiteCase,
+    pub status: TrialStatus,
+    pub observation: &'a GenericTrialObservation,
+    pub payload: &'a GenericTrialPayload,
+    pub trial: u32,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
 
 /// Optional Gate 2 / Gate 3 semantic judge clients for unmatched findings.
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +81,189 @@ pub struct ScoreTriageCaseParams<'a> {
     pub trial: u32,
     pub latency_ms: u64,
     pub error: Option<String>,
+}
+
+impl GenericTrialPayload {
+    /// Returns effective prompt tokens from top-level field or `metrics.prompt_tokens`.
+    #[must_use]
+    pub fn effective_prompt_tokens(&self) -> u64 {
+        if self.prompt_tokens > 0 {
+            return self.prompt_tokens;
+        }
+        self.metrics.as_ref().map_or(0, |m| m.prompt_tokens)
+    }
+
+    /// Returns effective total tokens from top-level field or `metrics` sum.
+    #[must_use]
+    pub fn effective_total_tokens(&self) -> u64 {
+        if self.total_tokens > 0 {
+            return self.total_tokens;
+        }
+        self.metrics
+            .as_ref()
+            .map_or(0, |m| m.prompt_tokens.saturating_add(m.completion_tokens))
+    }
+
+    /// Returns effective tool call count from top-level field, `metrics.executed_commands`,
+    /// or `tools_called.len()`.
+    #[must_use]
+    pub fn effective_tool_calls(&self) -> u32 {
+        if self.tool_calls > 0 {
+            return self.tool_calls;
+        }
+        if let Some(metrics) = &self.metrics
+            && metrics.executed_commands > 0
+        {
+            return metrics.executed_commands;
+        }
+        u32::try_from(self.tools_called.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// Returns `true` when a [`SuiteCase`] should be scored via deterministic generic assertions
+/// rather than Triage code-review finding matching.
+#[must_use]
+pub fn is_generic_case(case: &SuiteCase) -> bool {
+    !case.assertions.is_empty()
+        || (case.golden_findings.is_empty()
+            && !case.clean_pr
+            && case.expected_verdict.is_none()
+            && case.required_citations.is_empty()
+            && case.github_emulate.is_none())
+}
+
+/// Collects filesystem and payload observations needed to evaluate `case.assertions`.
+///
+/// Resolves `FileExists` and `AssertionTarget::File { path }` relative to `work_dir`
+/// (or the current directory if `None`), rejecting `..`, absolute paths, and symlink
+/// escapes, and bounding file reads to [`MAX_ASSERTION_FILE_BYTES`].
+#[must_use]
+pub fn collect_assertion_observation(
+    case: &SuiteCase,
+    work_dir: Option<&Path>,
+    exit_code: Option<i32>,
+    stdout: &str,
+    payload: &GenericTrialPayload,
+) -> GenericTrialObservation {
+    let base_dir = match work_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let mut existing_files = BTreeSet::new();
+    let mut file_contents = BTreeMap::new();
+
+    for assertion in &case.assertions {
+        match assertion {
+            CaseAssertion::FileExists { path } => {
+                if let Some(resolved) = resolve_safe_assertion_path(&base_dir, path)
+                    && resolved.exists()
+                {
+                    existing_files.insert(path.clone());
+                }
+            }
+            CaseAssertion::TextContains {
+                target: AssertionTarget::File { path },
+                ..
+            }
+            | CaseAssertion::TextNotContains {
+                target: AssertionTarget::File { path },
+                ..
+            } => {
+                if let Some(resolved) = resolve_safe_assertion_path(&base_dir, path)
+                    && resolved.is_file()
+                {
+                    existing_files.insert(path.clone());
+                    if let Ok(bytes) = read_file_bounded(&resolved, MAX_ASSERTION_FILE_BYTES) {
+                        file_contents
+                            .insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let output_json = payload
+        .output
+        .clone()
+        .or_else(|| {
+            payload
+                .text
+                .as_ref()
+                .map(|t| serde_json::Value::String(t.clone()))
+        })
+        .or_else(|| {
+            let trimmed = stdout.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+            } else {
+                None
+            }
+        });
+
+    GenericTrialObservation {
+        exit_code,
+        stdout: stdout.to_owned(),
+        output_json,
+        existing_files,
+        file_contents,
+        tools_called: payload.tools_called.clone(),
+        refused_tool_calls: payload.refused_tool_calls.clone(),
+    }
+}
+
+/// Scores a generic (assertion-bearing or non-code-review) case trial using
+/// [`evaluate_case_assertions`] and attaches token, tool-call, and artifact telemetry.
+#[must_use]
+pub fn score_generic_case(params: &ScoreGenericCaseParams<'_>) -> CaseTrialResult {
+    let checks = evaluate_case_assertions(&params.case.assertions, params.observation);
+    let passed = params.status.is_completed() && checks.iter().all(|c| c.passed);
+    CaseTrialResult {
+        case_id: params.case.id.clone(),
+        cluster_id: params.case.effective_cluster_id().to_owned(),
+        trial: params.trial,
+        status: params.status,
+        passed,
+        clean_pr: params.case.clean_pr,
+        verdict: None,
+        expected_verdict: params.case.expected_verdict,
+        checks,
+        finding_score: None,
+        candidate_count: 0,
+        golden_count: params.case.golden_findings.len(),
+        latency_ms: params.latency_ms,
+        error: params.error.clone(),
+        prompt_tokens: params.payload.effective_prompt_tokens(),
+        total_tokens: params.payload.effective_total_tokens(),
+        tool_calls: params.payload.effective_tool_calls(),
+        refused_tool_calls: params.payload.refused_tool_calls.clone(),
+        artifacts: params.payload.artifacts.clone(),
+    }
+}
+
+fn resolve_safe_assertion_path(base_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = base_dir.join(clean);
+    if let (Ok(canon_base), Ok(canon_cand)) = (base_dir.canonicalize(), candidate.canonicalize())
+        && !canon_cand.starts_with(&canon_base)
+    {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Loads a [`SuiteManifest`] from a JSON or TOML file on disk.
@@ -149,7 +365,15 @@ pub async fn score_triage_case(
         latency_ms: params.latency_ms,
         error,
     };
-    score_triage_case_core(&input).map_err(|e| e.to_string())
+    let mut result = score_triage_case_core(&input).map_err(|e| e.to_string())?;
+    result.prompt_tokens = params.report.effective_prompt_tokens();
+    result.total_tokens = params.report.effective_total_tokens();
+    result.tool_calls = params.report.effective_tool_calls();
+    result
+        .refused_tool_calls
+        .clone_from(&params.report.refused_tool_calls);
+    result.artifacts.clone_from(&params.report.artifacts);
+    Ok(result)
 }
 
 /// Parses a Gate 3 judge JSON response (`{"matched": bool, "confidence": f64, "reasoning": "..."}`)
@@ -310,6 +534,7 @@ async fn judge_pair(
         top_p: None,
         top_k: None,
         max_tokens: Some(2048),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
 

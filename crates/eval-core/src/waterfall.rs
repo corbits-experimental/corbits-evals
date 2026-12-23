@@ -1605,6 +1605,7 @@ fn emit_injected_turn(
                     top_p: None,
                     top_k: None,
                     max_tokens: None,
+                    images: Vec::new(),
                     metadata: BTreeMap::new(),
                 }
             };

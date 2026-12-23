@@ -1,4 +1,4 @@
-//! `corbits-eval bench`: sealed Benchmark Mode computing `pass@k`, `pass^k`,
+//! `ceval bench`: sealed Benchmark Mode computing `pass@k`, `pass^k`,
 //! repo/PR-clustered standard errors, fail-closed `TrialStatus` isolation, and
 //! regression-budget gating.
 
@@ -11,14 +11,15 @@ use eval_core::grade::{
     TrialStatus, clustered_standard_error, evaluate_regression_budget, pass_at_k, pass_pow_k,
 };
 use eval_core::keys::{CaseId, sha256_bytes};
+use eval_core::suite::SuiteRunResult;
 use eval_drivers::martian::{load_martian_evaluations, score_one_martian_pr};
 use eval_drivers::store::read_file_bounded;
 use serde::{Deserialize, Serialize};
 
-/// CLI arguments for `corbits-eval bench`.
+/// CLI arguments for `ceval bench`.
 #[derive(Debug, Args)]
 pub(crate) struct BenchArgs {
-    /// Path to a benchmark clusters JSON file or a Martian `evaluations.json` file.
+    /// Path to a `SuiteRunResult` JSON, benchmark clusters JSON, or Martian `evaluations.json` file.
     pub target: PathBuf,
     /// Tool key when benchmarking a Martian `evaluations.json` file.
     #[arg(long)]
@@ -29,7 +30,7 @@ pub(crate) struct BenchArgs {
     /// Allow non-completed trials (`RateLimited`, `Timeout`, `InfraError`) instead of failing closed.
     #[arg(long, default_value_t = false)]
     pub allow_incomplete: bool,
-    /// Optional baseline JSON file containing an array of passing `CaseId` strings for regression gating.
+    /// Optional baseline JSON file (`SuiteRunResult`, `{"passed_cases": [...]}`, or string array) for regression gating.
     #[arg(long)]
     pub baseline: Option<PathBuf>,
     /// Maximum newly-missed cases allowed by the regression budget.
@@ -89,7 +90,7 @@ struct ClusterRollup {
 
 const MAX_BENCH_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Executes `corbits-eval bench`.
+/// Executes `ceval bench`.
 ///
 /// # Errors
 /// Returns an error if input validation fails, fail-closed status triggers, or regression gate fails.
@@ -323,9 +324,24 @@ fn load_clusters(
         .collect())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BaselineCaseIdsFile {
+    Wrapped { passed_cases: Vec<String> },
+    Direct(Vec<String>),
+}
+
 fn load_baseline_case_ids(path: &Path) -> Result<Vec<CaseId>, String> {
     let bytes = read_file_bounded(path, MAX_BENCH_FILE_BYTES).map_err(|e| e.to_string())?;
-    let raw: Vec<String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Ok(suite) = serde_json::from_slice::<SuiteRunResult>(&bytes) {
+        return Ok(suite.passing_case_ids());
+    }
+    let parsed: BaselineCaseIdsFile = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("failed to parse baseline {}: {e}", path.display()))?;
+    let raw = match parsed {
+        BaselineCaseIdsFile::Wrapped { passed_cases }
+        | BaselineCaseIdsFile::Direct(passed_cases) => passed_cases,
+    };
     raw.into_iter()
         .map(|s| sanitize_case_id(&s))
         .collect::<Result<Vec<_>, _>>()

@@ -59,6 +59,7 @@ fn sample_model_pair(tool_name: &str, cost_micros: u64) -> (InferenceRequest, In
         top_p: None,
         top_k: None,
         max_tokens: Some(1024),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     };
     let resp = InferenceResponse {

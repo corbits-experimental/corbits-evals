@@ -77,6 +77,7 @@ fn sample_request() -> InferenceRequest {
         top_p: None,
         top_k: None,
         max_tokens: Some(512),
+        images: Vec::new(),
         metadata: BTreeMap::new(),
     }
 }
@@ -1473,5 +1474,429 @@ fn cli_run_stateless_suite_and_suite_ab_html_report() -> TestResult {
     assert!(html.contains("buggy-case"));
     assert!(html.contains("clean-case"));
     assert!(html.contains("PASS &rarr; FAIL"));
+    Ok(())
+}
+
+fn write_generic_test_suite(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let state_fast = dir.join("state-fast");
+    let state_slow = dir.join("state-slow");
+    fs::create_dir_all(&state_fast)?;
+    fs::create_dir_all(&state_slow)?;
+
+    let suite_path = dir.join("generic-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "generic-app-suite",
+            "cases": [
+                {
+                    "id": "fast-json",
+                    "state_dir": state_fast.to_str().ok_or("bad state_fast")?,
+                    "input": "hello-world",
+                    "tags": ["fast", "smoke"],
+                    "assertions": [
+                        { "kind": "exit_code", "expected": 0 },
+                        { "kind": "file_exists", "path": "receipt.txt" },
+                        { "kind": "text_contains", "needle": "hello-world", "target": "stdout" },
+                        { "kind": "json_path_eq", "path": "status", "expected": "ok" },
+                        { "kind": "tool_called", "tool": "apply_coupon" }
+                    ]
+                },
+                {
+                    "id": "plain-text",
+                    "state_dir": state_slow.to_str().ok_or("bad state_slow")?,
+                    "input": "plain-ping",
+                    "tags": ["slow"],
+                    "assertions": [
+                        { "kind": "exit_code", "expected": 0 },
+                        { "kind": "text_contains", "needle": "plain-ping", "target": "stdout" }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    Ok(suite_path)
+}
+
+fn assert_generic_expect_fix_and_latency(
+    dir: &Path,
+    suite_str: &str,
+    base_out_str: &str,
+) -> TestResult {
+    let cand_out_path = dir.join("generic-cand.json");
+    let cand_out_str = cand_out_path.to_str().ok_or("bad cand path")?;
+    let cand_script = dir.join("run_cand.sh");
+    fs::write(
+        &cand_script,
+        r#"#!/bin/sh
+printf 'ok' > "$CEVAL_STATE_DIR/receipt.txt"
+echo "input=$CEVAL_INPUT"
+cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"output":{"status":"ok"},"prompt_tokens":120,"total_tokens":180,"tool_calls":2,"tools_called":["apply_coupon"]}
+EOF
+"#,
+    )?;
+    let cand_fix_ok = run_json_cli(&[
+        "run",
+        suite_str,
+        "--tag",
+        "fast",
+        "--cmd",
+        &format!("sh {}", cand_script.to_str().ok_or("bad cand script")?),
+        "--baseline",
+        base_out_str,
+        "--expect-fix",
+        "fast-json",
+        "--out",
+        cand_out_str,
+        "--json",
+    ])?;
+    assert_eq!(
+        cand_fix_ok.pointer("/baseline_regression/passed"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        cand_fix_ok.pointer("/aggregate/mean_total_tokens"),
+        Some(&Value::from(180.0))
+    );
+    assert_eq!(
+        cand_fix_ok.pointer("/aggregate/mean_tool_calls"),
+        Some(&Value::from(2.0))
+    );
+
+    let slow_script = dir.join("run_slow.sh");
+    fs::write(
+        &slow_script,
+        r#"#!/bin/sh
+sleep 0.2
+printf 'ok' > "$CEVAL_STATE_DIR/receipt.txt"
+echo "input=$CEVAL_INPUT"
+cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"output":{"status":"ok"},"prompt_tokens":120,"total_tokens":180,"tool_calls":2,"tools_called":["apply_coupon"]}
+EOF
+"#,
+    )?;
+    let latency_fail = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--tag",
+            "fast",
+            "--cmd",
+            &format!("sh {}", slow_script.to_str().ok_or("bad slow script")?),
+            "--baseline",
+            base_out_str,
+            "--max-latency-ratio",
+            "0.01",
+            "--json",
+        ])
+        .output()?;
+    assert!(!latency_fail.status.success());
+    let latency_json: Value = serde_json::from_slice(&latency_fail.stdout)?;
+    assert_eq!(
+        latency_json.pointer("/baseline_regression/passed"),
+        Some(&Value::Bool(false))
+    );
+    let violations = latency_json
+        .pointer("/baseline_regression/budget_violations")
+        .and_then(Value::as_array)
+        .ok_or("missing budget_violations")?;
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("mean_latency_ms")))
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_run_generic_assertions_tags_expect_fix_and_latency_budget() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = write_generic_test_suite(dir.path())?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+
+    let no_tag_match = scrubbed_cmd()
+        .args(["run", suite_str, "--tag", "nonexistent", "--cmd", "true"])
+        .output()?;
+    assert!(!no_tag_match.status.success());
+    assert!(String::from_utf8_lossy(&no_tag_match.stderr).contains("--tag"));
+
+    let plain_out = run_json_cli(&[
+        "run",
+        suite_str,
+        "--tag",
+        "slow",
+        "--cmd",
+        "echo {input}",
+        "--strict",
+        "--json",
+    ])?;
+    assert_eq!(
+        plain_out.pointer("/aggregate/total_cases"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        plain_out
+            .pointer("/cases/0/case_id")
+            .and_then(Value::as_str),
+        Some("plain-text")
+    );
+    assert_eq!(
+        plain_out.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(1))
+    );
+
+    let base_out_path = dir.path().join("generic-base.json");
+    let base_out_str = base_out_path.to_str().ok_or("bad base path")?;
+    let base_script = dir.path().join("run_base.sh");
+    fs::write(
+        &base_script,
+        r#"#!/bin/sh
+echo "input=$CEVAL_INPUT"
+cat > "$CEVAL_OUTPUT_FILE" <<'EOF'
+{"output":{"status":"fail"},"prompt_tokens":100,"total_tokens":150,"tool_calls":1,"tools_called":["other_tool"]}
+EOF
+"#,
+    )?;
+    let base_run = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--tag",
+            "fast",
+            "--cmd",
+            &format!("sh {}", base_script.to_str().ok_or("bad script")?),
+            "--out",
+            base_out_str,
+            "--json",
+        ])
+        .output()?;
+    assert!(base_run.status.success());
+    let base_json: Value = serde_json::from_slice(&base_run.stdout)?;
+    assert_eq!(
+        base_json.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(0))
+    );
+
+    assert_generic_expect_fix_and_latency(dir.path(), suite_str, base_out_str)
+}
+
+#[test]
+fn cli_bench_accepts_unified_suite_run_result_baseline() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "bench-unified",
+            "cases": [
+                {
+                    "id": "case-a",
+                    "assertions": [{ "kind": "exit_code", "expected": 0 }]
+                },
+                {
+                    "id": "case-b",
+                    "assertions": [{ "kind": "exit_code", "expected": 0 }]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+    let base_file = dir.path().join("base.json");
+    let cand_file = dir.path().join("cand.json");
+    let base_str = base_file.to_str().ok_or("bad base")?;
+    let cand_str = cand_file.to_str().ok_or("bad cand")?;
+
+    let _ = run_json_cli(&[
+        "run", suite_str, "--cmd", "true", "--out", base_str, "--json",
+    ])?;
+    let _ = run_json_cli(&[
+        "run",
+        suite_str,
+        "--cmd",
+        "if [ \"$CEVAL_CASE_ID\" = \"case-b\" ]; then exit 1; fi",
+        "--out",
+        cand_str,
+        "--json",
+    ])?;
+
+    // Bench with unified SuiteRunResult baseline passes when candidate matches baseline.
+    let bench_pass = run_json_cli(&[
+        "bench",
+        base_str,
+        "--baseline",
+        base_str,
+        "--max-miss",
+        "0",
+        "--json",
+    ])?;
+    assert_eq!(bench_pass.get("gate_passed"), Some(&Value::Bool(true)));
+
+    // Bench with unified SuiteRunResult baseline fails closed on regression.
+    let bench_fail = scrubbed_cmd()
+        .args([
+            "bench",
+            cand_str,
+            "--baseline",
+            base_str,
+            "--max-miss",
+            "0",
+            "--json",
+        ])
+        .output()?;
+    assert!(!bench_fail.status.success());
+    let bench_fail_json: Value = serde_json::from_slice(&bench_fail.stdout)?;
+    assert_eq!(
+        bench_fail_json.get("gate_passed"),
+        Some(&Value::Bool(false))
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_capture_step_from_run_jsonl_writes_suite_case() -> TestResult {
+    let dir = TempDir::new()?;
+    let store_dir = dir.path().join("store");
+    seed_base_run(&store_dir, "cap-run")?;
+
+    let run_jsonl = store_dir.join("runs/cap-run.jsonl");
+    let out_case = dir.path().join("case.json");
+    let out = scrubbed_cmd()
+        .args([
+            "capture",
+            run_jsonl.to_str().ok_or("bad jsonl")?,
+            "--step",
+            "2",
+            "--case-id",
+            "captured-s2",
+            "--out",
+            out_case.to_str().ok_or("bad out")?,
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "ceval capture failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out_case.is_file());
+    let captured: Value = serde_json::from_str(&fs::read_to_string(&out_case)?)?;
+    assert_eq!(
+        captured.get("id").and_then(Value::as_str),
+        Some("captured-s2")
+    );
+    assert_eq!(
+        captured.pointer("/tags/0").and_then(Value::as_str),
+        Some("captured")
+    );
+    assert!(
+        captured
+            .get("input")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("Review PR #10"))
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_report_suite_ab_embeds_png_artifacts_and_telemetry_deltas() -> TestResult {
+    // Minimal valid 1x1 PNG file bytes.
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let dir = TempDir::new()?;
+    let artifacts_dir = dir.path().join("artifacts");
+    fs::create_dir_all(&artifacts_dir)?;
+    let base_png = artifacts_dir.join("base-shot.png");
+    let cand_png = artifacts_dir.join("cand-shot.png");
+    fs::write(&base_png, TINY_PNG)?;
+    fs::write(&cand_png, TINY_PNG)?;
+
+    let suite_path = dir.path().join("visual-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "visual-ab",
+            "cases": [{
+                "id": "home-page",
+                "assertions": [{ "kind": "exit_code", "expected": 0 }]
+            }]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+    let base_res = dir.path().join("base.json");
+    let cand_res = dir.path().join("cand.json");
+    let base_str = base_res.to_str().ok_or("bad base")?;
+    let cand_str = cand_res.to_str().ok_or("bad cand")?;
+
+    let base_payload = serde_json::json!({
+        "prompt_tokens": 100,
+        "total_tokens": 200,
+        "tool_calls": 2,
+        "refused_tool_calls": [],
+        "artifacts": ["artifacts/base-shot.png"]
+    })
+    .to_string();
+    let cand_payload = serde_json::json!({
+        "prompt_tokens": 150,
+        "total_tokens": 300,
+        "tool_calls": 4,
+        "refused_tool_calls": ["delete_db"],
+        "artifacts": ["artifacts/cand-shot.png"]
+    })
+    .to_string();
+
+    let _ = run_json_cli(&[
+        "run",
+        suite_str,
+        "--cmd",
+        &format!("printf '%s' '{base_payload}' > \"$CEVAL_OUTPUT_FILE\""),
+        "--out",
+        base_str,
+        "--json",
+    ])?;
+    let _ = run_json_cli(&[
+        "run",
+        suite_str,
+        "--cmd",
+        &format!("printf '%s' '{cand_payload}' > \"$CEVAL_OUTPUT_FILE\""),
+        "--out",
+        cand_str,
+        "--json",
+    ])?;
+
+    let html_path = dir.path().join("visual-diff.html");
+    let rep_out = scrubbed_cmd()
+        .args([
+            "report",
+            "--suite-base",
+            base_str,
+            "--suite-cand",
+            cand_str,
+            "--out",
+            html_path.to_str().ok_or("bad html")?,
+        ])
+        .output()?;
+    assert!(
+        rep_out.status.success(),
+        "report failed: {}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    let html = fs::read_to_string(&html_path)?;
+    assert!(html.contains("Mean Tokens"));
+    assert!(html.contains("Tool Calls"));
+    assert!(html.contains("Refused Tools"));
+    assert!(html.contains("Baseline vs Candidate Artifacts"));
+    assert!(html.contains("base-shot.png"));
+    assert!(html.contains("cand-shot.png"));
+    assert!(html.contains("data:image/png;base64,"));
     Ok(())
 }
