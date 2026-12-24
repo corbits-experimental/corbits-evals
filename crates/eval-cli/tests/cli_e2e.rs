@@ -2717,3 +2717,181 @@ fn cli_run_chains_pass_mutated_state_and_mark_downstream_not_run() -> TestResult
     // 4. Cycle detection fails cleanly before executing any command.
     assert_chain_cycle_rejected(dir.path())
 }
+
+#[test]
+fn cli_run_and_report_hide_review_metrics_for_app_suites() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("app-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "checkout-app",
+            "cases": [
+                {
+                    "id": "apply-coupon",
+                    "assertions": [
+                        { "kind": "exit_code", "expected": 0 },
+                        { "kind": "text_contains", "needle": "SAVE20" }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+    let base_out = dir.path().join("base.json");
+    let cand_out = dir.path().join("cand.json");
+    let base_str = base_out.to_str().ok_or("bad base path")?;
+    let cand_str = cand_out.to_str().ok_or("bad cand path")?;
+
+    let run_out = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--cmd",
+            "printf 'applied SAVE20'",
+            "--out",
+            base_str,
+        ])
+        .output()?;
+    assert!(
+        run_out.status.success(),
+        "ceval run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(!stdout.contains("Score (F1)"), "unexpected F1 in: {stdout}");
+    assert!(
+        !stdout.contains("Precision / Recall"),
+        "unexpected Precision/Recall in: {stdout}"
+    );
+    assert!(
+        !stdout.contains("TP/FP/FN"),
+        "unexpected TP/FP/FN in: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Clean-PR False Alarms"),
+        "unexpected Clean-PR False Alarms in: {stdout}"
+    );
+    assert!(
+        stdout.contains("Pass Rate"),
+        "missing Pass Rate in: {stdout}"
+    );
+    assert!(stdout.contains("Checks"), "missing Checks in: {stdout}");
+    assert!(stdout.contains("2/2"), "missing 2/2 checks in: {stdout}");
+
+    fs::copy(&base_out, &cand_out)?;
+    let html_path = dir.path().join("app-diff.html");
+    let html_str = html_path.to_str().ok_or("bad html path")?;
+    let report_out = scrubbed_cmd()
+        .args([
+            "report",
+            "--suite-base",
+            base_str,
+            "--suite-cand",
+            cand_str,
+            "--out",
+            html_str,
+        ])
+        .output()?;
+    assert!(
+        report_out.status.success(),
+        "ceval report failed: {}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let html = fs::read_to_string(&html_path)?;
+    assert!(!html.contains("TP/FP/FN"));
+    assert!(!html.contains("TP / FP / FN"));
+    assert!(!html.contains("Clean-PR FA"));
+    assert!(!html.contains("Clean-PR False Alarm"));
+    assert!(!html.contains("F1 Score"));
+    assert!(!html.contains("Precision / Recall"));
+    assert!(html.contains("Pass Rate"));
+    assert!(html.contains("Checks"));
+    Ok(())
+}
+
+#[test]
+fn cli_run_enforces_max_memory_mb_parallel_budget() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("mem-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "mem-budget",
+            "cases": [
+                {
+                    "id": "heavy-a",
+                    "memory_mb": 600,
+                    "assertions": [{ "kind": "exit_code", "expected": 0 }]
+                },
+                {
+                    "id": "heavy-b",
+                    "memory_mb": 600,
+                    "assertions": [{ "kind": "exit_code", "expected": 0 }]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+
+    // 1. Upfront rejection when a case exceeds --max-memory-mb (must not execute cmd).
+    let ran_marker = dir.path().join("ran-marker.txt");
+    let marker_str = ran_marker.to_str().ok_or("bad marker path")?;
+    let marker_cmd = format!("printf 'ran' > '{marker_str}'");
+    let too_small = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--concurrency",
+            "2",
+            "--max-memory-mb",
+            "500",
+            "--cmd",
+            &marker_cmd,
+        ])
+        .output()?;
+    assert!(!too_small.status.success());
+    assert!(
+        !ran_marker.exists(),
+        "command must not run when case exceeds --max-memory-mb"
+    );
+    let err_text = String::from_utf8_lossy(&too_small.stderr);
+    assert!(
+        err_text.contains("heavy-a") && err_text.contains("max-memory-mb"),
+        "expected case name and flag in stderr, got: {err_text}"
+    );
+
+    // 2. Two 600 MB cases under --concurrency 2 --max-memory-mb 1000 must never overlap.
+    let lock_dir = dir.path().join("active.lock");
+    let overlap_file = dir.path().join("overlap.txt");
+    let lock_str = lock_dir.to_str().ok_or("bad lock path")?;
+    let overlap_str = overlap_file.to_str().ok_or("bad overlap path")?;
+    let overlap_cmd = format!(
+        "if ! mkdir '{lock_str}' 2>/dev/null; then printf 'overlap' > '{overlap_str}'; exit 1; fi; sleep 0.2; rmdir '{lock_str}'"
+    );
+    let ok_out = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--concurrency",
+            "2",
+            "--max-memory-mb",
+            "1000",
+            "--cmd",
+            &overlap_cmd,
+        ])
+        .output()?;
+    assert!(
+        ok_out.status.success(),
+        "expected serialized memory-bounded run to pass, stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(
+        !overlap_file.exists(),
+        "cases exceeded memory budget and overlapped concurrently"
+    );
+    assert!(!lock_dir.exists());
+    Ok(())
+}

@@ -100,7 +100,7 @@ Write trial output, telemetry, and relative artifact paths as JSON to `$CEVAL_OU
 }
 ```
 
-Run fast checks during development, run browser checks before release, or compare two prompts side by side. Note that `--cmd` runs inside the trial working directory, so pass an absolute path (such as `"$PWD/eval-app.sh"`) for local scripts. By default `ceval run` exits non-zero when any case fails or does not complete; pass `--allow-failures` to exit `0` when collecting an exploratory baseline.
+Run fast checks during development, run browser checks before release, or compare two prompts side by side. Set optional `"memory_mb"` on heavy cases and pass `--max-memory-mb` to cap concurrent RAM usage alongside `--concurrency`. Note that `--cmd` runs inside the trial working directory, so pass an absolute path (such as `"$PWD/eval-app.sh"`) for local scripts. By default `ceval run` exits non-zero when any case fails or does not complete; pass `--allow-failures` to exit `0` when collecting an exploratory baseline.
 
 ```sh
 ceval run suite.json --tag fast --cmd "$PWD/eval-app.sh" --out fast.json

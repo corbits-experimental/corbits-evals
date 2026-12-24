@@ -189,6 +189,8 @@ pub struct SuiteCase {
     pub trials: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<CaseId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<CaseAssertion>,
 }
@@ -257,6 +259,10 @@ pub struct SuiteCaseSummary {
     pub non_completed_trials: usize,
     #[serde(default)]
     pub not_run_trials: u32,
+    #[serde(default)]
+    pub passed_checks: u32,
+    #[serde(default)]
+    pub total_checks: u32,
     pub tp: usize,
     pub fp: usize,
     pub fn_count: usize,
@@ -327,6 +333,8 @@ pub struct SuiteRunResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_regression: Option<SuiteRegressionSummary>,
     pub gate_passed: bool,
+    #[serde(default)]
+    pub has_review_findings: bool,
     pub cases: Vec<SuiteCaseSummary>,
     pub trials: Vec<CaseTrialResult>,
     pub clusters: Vec<ClusterObservation>,
@@ -401,6 +409,16 @@ impl SuiteManifest {
 }
 
 impl SuiteRunResult {
+    /// Returns `true` when the suite contains review-specific findings or signals.
+    #[must_use]
+    pub fn show_review_metrics(&self) -> bool {
+        self.has_review_findings
+            || self
+                .cases
+                .iter()
+                .any(|c| c.clean_pr || c.tp > 0 || c.fp > 0 || c.fn_count > 0)
+    }
+
     /// Returns all case IDs whose trials all completed and passed.
     #[must_use]
     pub fn passing_case_ids(&self) -> Vec<CaseId> {
@@ -1184,6 +1202,7 @@ pub fn capture_step_as_case(
         tags: vec!["captured".to_owned()],
         trials: None,
         after: None,
+        memory_mb: None,
         assertions: Vec::new(),
     })
 }
@@ -1386,6 +1405,7 @@ pub fn aggregate_suite_results(
         _ => None,
     };
     let gate_passed = regression.as_ref().is_none_or(|r| r.passed);
+    let has_review_findings = suite_has_review_findings(manifest, &trials);
 
     Ok(SuiteRunResult {
         suite_name,
@@ -1417,10 +1437,46 @@ pub fn aggregate_suite_results(
         regression,
         baseline_regression: None,
         gate_passed,
+        has_review_findings,
         cases,
         trials,
         clusters,
     })
+}
+
+fn suite_has_review_findings(manifest: &SuiteManifest, trials: &[CaseTrialResult]) -> bool {
+    manifest.cases.iter().any(|c| {
+        !c.golden_findings.is_empty()
+            || c.clean_pr
+            || c.expected_verdict.is_some()
+            || !c.required_citations.is_empty()
+            || c.github_emulate.is_some()
+    }) || trials.iter().any(|t| t.finding_score.is_some())
+}
+
+fn count_trial_checks(checks: &[SuiteCheckResult]) -> (u32, u32) {
+    let total = u32::try_from(checks.len()).unwrap_or(u32::MAX);
+    let passed = u32::try_from(checks.iter().filter(|c| c.passed).count()).unwrap_or(u32::MAX);
+    (passed, total)
+}
+
+fn compute_case_pass_k(
+    case: &SuiteCase,
+    comp: u32,
+    pass: u32,
+    k: u32,
+    acc: &mut SuiteAccumulator,
+) -> Result<(Option<f64>, Option<f64>), GradeError> {
+    if comp == 0 {
+        return Ok((None, None));
+    }
+    let k_eff = comp.min(case.trials.unwrap_or(k).max(1));
+    let a = pass_at_k(comp, pass, k_eff)?;
+    let b = pass_pow_k(comp, pass, k_eff)?;
+    acc.pass_at_k_sum += a;
+    acc.pass_pow_k_sum += b;
+    acc.pass_k_counted = acc.pass_k_counted.saturating_add(1);
+    Ok((Some(a), Some(b)))
 }
 
 fn summarize_single_case(
@@ -1433,6 +1489,8 @@ fn summarize_single_case(
     let mut pass = 0u32;
     let mut non_comp = 0usize;
     let mut not_run = 0u32;
+    let mut passed_checks = 0u32;
+    let mut total_checks = 0u32;
     let mut hits = 0usize;
     let mut false_alarms = 0usize;
     let mut misses = 0usize;
@@ -1452,6 +1510,9 @@ fn summarize_single_case(
         if tr.status.is_completed() {
             comp = comp.saturating_add(1);
             acc.completed_trials = acc.completed_trials.saturating_add(1);
+            let (trial_passed, trial_total) = count_trial_checks(&tr.checks);
+            passed_checks = passed_checks.saturating_add(trial_passed);
+            total_checks = total_checks.saturating_add(trial_total);
             if tr.passed {
                 pass = pass.saturating_add(1);
             }
@@ -1481,18 +1542,7 @@ fn summarize_single_case(
     acc.false_pos = acc.false_pos.saturating_add(false_alarms);
     acc.false_neg = acc.false_neg.saturating_add(misses);
 
-    let case_trials_target = case.trials.unwrap_or(k).max(1);
-    let (pk, ppk) = if comp > 0 {
-        let k_eff = comp.min(case_trials_target);
-        let a = pass_at_k(comp, pass, k_eff)?;
-        let b = pass_pow_k(comp, pass, k_eff)?;
-        acc.pass_at_k_sum += a;
-        acc.pass_pow_k_sum += b;
-        acc.pass_k_counted = acc.pass_k_counted.saturating_add(1);
-        (Some(a), Some(b))
-    } else {
-        (None, None)
-    };
+    let (pk, ppk) = compute_case_pass_k(case, comp, pass, k, acc)?;
 
     if non_comp == 0 && comp > 0 && pass == comp {
         acc.current_passed_ids.push(case.id.clone());
@@ -1515,6 +1565,8 @@ fn summarize_single_case(
         passed_trials: pass,
         non_completed_trials: non_comp,
         not_run_trials: not_run,
+        passed_checks,
+        total_checks,
         tp: hits,
         fp: false_alarms,
         fn_count: misses,

@@ -54,6 +54,9 @@ pub(crate) struct RunArgs {
     /// Maximum number of concurrent case-trial executions.
     #[arg(long, default_value_t = 2)]
     pub concurrency: usize,
+    /// Optional total memory budget in MiB across concurrent case-trial executions.
+    #[arg(long = "max-memory-mb")]
+    pub max_memory_mb: Option<u32>,
     /// Per-trial subject timeout in seconds.
     #[arg(long, default_value_t = 300)]
     pub timeout_secs: u64,
@@ -146,6 +149,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     let is_subset_run = has_tag_filter || has_case_filter;
     let loaded_manifest = load_suite_manifest(&args.suite)?;
     validate_case_trials(&loaded_manifest.cases)?;
+    validate_case_memory(&loaded_manifest.cases)?;
     let effective_trials = validate_after_graph(&loaded_manifest.cases, args.trials)?;
     let all_cases = loaded_manifest.cases.clone();
     let manifest = filter_manifest_by_cases(loaded_manifest, &args.cases)?;
@@ -170,8 +174,14 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     });
     let ctx = Arc::new(build_run_context(args)?);
 
-    let (trial_results, artifact_warnings) =
-        run_all_trials(&manifest.cases, args.trials, args.concurrency, ctx).await?;
+    let (trial_results, artifact_warnings) = run_all_trials(
+        &manifest.cases,
+        args.trials,
+        args.concurrency,
+        args.max_memory_mb,
+        ctx,
+    )
+    .await?;
 
     let suite_name = if manifest.name.is_empty() {
         args.suite
@@ -237,6 +247,9 @@ fn validate_run_args(args: &RunArgs) -> Result<(), String> {
     if args.concurrency == 0 {
         return Err("--concurrency must be >= 1".to_owned());
     }
+    if args.max_memory_mb == Some(0) {
+        return Err("--max-memory-mb must be >= 1".to_owned());
+    }
     if args.timeout_secs == 0 {
         return Err("--timeout-secs must be >= 1".to_owned());
     }
@@ -266,6 +279,18 @@ fn validate_case_trials(cases: &[SuiteCase]) -> Result<(), String> {
         if case.trials == Some(0) {
             return Err(format!(
                 "case '{}' has invalid trials=0; must be >= 1",
+                case.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_case_memory(cases: &[SuiteCase]) -> Result<(), String> {
+    for case in cases {
+        if case.memory_mb == Some(0) {
+            return Err(format!(
+                "case '{}' has invalid memory_mb=0; must be >= 1",
                 case.id
             ));
         }
@@ -590,10 +615,28 @@ async fn run_all_trials(
     cases: &[SuiteCase],
     default_trials: u32,
     concurrency: usize,
+    max_memory_mb: Option<u32>,
     ctx: Arc<SharedRunContext>,
 ) -> Result<(Vec<CaseTrialResult>, Vec<String>), String> {
     let sem = Arc::new(Semaphore::new(concurrency));
     let chains = group_cases_into_chains(cases, default_trials);
+    if let Some(max_mem) = max_memory_mb {
+        for chain in &chains {
+            if let Some(heavy) = chain
+                .cases
+                .iter()
+                .find(|c| c.memory_mb.is_some_and(|mb| mb > max_mem))
+            {
+                let req = heavy.memory_mb.unwrap_or(0);
+                return Err(format!(
+                    "case '{}' requires memory_mb={req}, which exceeds --max-memory-mb {max_mem}",
+                    heavy.id
+                ));
+            }
+        }
+    }
+    let mem_sem =
+        max_memory_mb.map(|mb| Arc::new(Semaphore::new(usize::try_from(mb).unwrap_or(usize::MAX))));
     let total_units: usize = chains
         .iter()
         .map(|chain| usize::try_from(chain.trials).unwrap_or(1))
@@ -601,7 +644,22 @@ async fn run_all_trials(
     let mut handles = Vec::with_capacity(total_units);
 
     for chain in chains {
+        let req_mb = chain
+            .cases
+            .iter()
+            .filter_map(|c| c.memory_mb)
+            .max()
+            .unwrap_or(0);
         for trial in 1..=chain.trials {
+            let mem_permit = match &mem_sem {
+                Some(msem) if req_mb > 0 => Some(
+                    Arc::clone(msem)
+                        .acquire_many_owned(req_mb)
+                        .await
+                        .map_err(|e| format!("memory semaphore closed: {e}"))?,
+                ),
+                _ => None,
+            };
             let permit = Arc::clone(&sem)
                 .acquire_owned()
                 .await
@@ -609,6 +667,7 @@ async fn run_all_trials(
             let chain_clone = chain.clone();
             let ctx_clone = Arc::clone(&ctx);
             handles.push(tokio::spawn(async move {
+                let _mem_permit = mem_permit;
                 let _permit = permit;
                 execute_chain_trial(&chain_clone, trial, &ctx_clone).await
             }));
@@ -1641,6 +1700,7 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
         format!("({passed_trials}/{} trials)", agg.completed_trials)
     };
 
+    let show_review = result.show_review_metrics();
     let mut rows = vec![
         ("Ship Gate", ship_gate),
         (
@@ -1650,8 +1710,10 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
                 crate::output::render_bar("", pass_rate, 16)
             ),
         ),
-        ("Score (F1)", crate::output::render_bar("", agg.f1, 16)),
-        (
+    ];
+    if show_review {
+        rows.push(("Score (F1)", crate::output::render_bar("", agg.f1, 16)));
+        rows.push((
             "Precision / Recall",
             format!(
                 "{:.1}% / {:.1}%  (TP {}  FP {}  FN {})",
@@ -1661,8 +1723,8 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
                 agg.fp,
                 agg.fn_count
             ),
-        ),
-        (
+        ));
+        rows.push((
             "Clean-PR False Alarms",
             format!(
                 "{}/{} ({:.1}%)",
@@ -1670,9 +1732,22 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
                 agg.clean_prs,
                 agg.clean_pr_false_alarm_rate * 100.0
             ),
-        ),
-    ];
-    append_suite_optional_rows(&mut rows, result);
+        ));
+        append_suite_optional_rows(&mut rows, result);
+        append_suite_resource_rows(&mut rows, agg);
+    } else {
+        let passed_checks: u32 = result
+            .cases
+            .iter()
+            .fold(0u32, |acc, c| acc.saturating_add(c.passed_checks));
+        let total_checks: u32 = result
+            .cases
+            .iter()
+            .fold(0u32, |acc, c| acc.saturating_add(c.total_checks));
+        rows.push(("Checks", format!("{passed_checks}/{total_checks}")));
+        append_suite_resource_rows(&mut rows, agg);
+        append_suite_optional_rows(&mut rows, result);
+    }
 
     let table = render_suite_case_table(result);
     let mut blocks = vec![table];
@@ -1681,6 +1756,22 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
     }
     let title = format!("Suite Run: {}", result.suite_name);
     crate::output::write_stdout_line(&crate::output::render_card(&title, &rows, &blocks));
+}
+
+fn append_suite_resource_rows(
+    rows: &mut Vec<(&'static str, String)>,
+    agg: &eval_core::suite::SuiteAggregate,
+) {
+    rows.push(("Avg Time", format!("{:.0} ms", agg.mean_latency_ms)));
+    rows.push((
+        "Avg Tokens",
+        format!(
+            "{:.0} total ({:.0} prompt)",
+            agg.mean_total_tokens, agg.mean_prompt_tokens
+        ),
+    ));
+    rows.push(("Tool Calls", format!("{:.1} / trial", agg.mean_tool_calls)));
+    rows.push(("Refused Tools", agg.total_refused_tool_calls.to_string()));
 }
 
 fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &SuiteRunResult) {
@@ -1751,19 +1842,10 @@ fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &S
             ),
         ));
     }
-    rows.push(("Avg Time", format!("{:.0} ms", agg.mean_latency_ms)));
-    rows.push((
-        "Avg Tokens",
-        format!(
-            "{:.0} total ({:.0} prompt)",
-            agg.mean_total_tokens, agg.mean_prompt_tokens
-        ),
-    ));
-    rows.push(("Tool Calls", format!("{:.1} / trial", agg.mean_tool_calls)));
-    rows.push(("Refused Tools", agg.total_refused_tool_calls.to_string()));
 }
 
 fn render_suite_case_table(result: &SuiteRunResult) -> String {
+    let show_review = result.show_review_metrics();
     let case_rows: Vec<[String; 7]> = result
         .cases
         .iter()
@@ -1786,22 +1868,37 @@ fn render_suite_case_table(result: &SuiteRunResult) -> String {
             } else {
                 first_case_failure_detail(result, &c.case_id)
             };
-            [
-                c.case_id.as_str().to_owned(),
-                status_badge,
-                format!("{}/{}", c.passed_trials, c.completed_trials),
-                format!("{}/{}/{}", c.tp, c.fp, c.fn_count),
-                format!("{:.1}%", c.f1 * 100.0),
-                format!("{:.0}ms", c.mean_latency_ms),
-                detail,
-            ]
+            if show_review {
+                [
+                    c.case_id.as_str().to_owned(),
+                    status_badge,
+                    format!("{}/{}", c.passed_trials, c.completed_trials),
+                    format!("{}/{}/{}", c.tp, c.fp, c.fn_count),
+                    format!("{:.1}%", c.f1 * 100.0),
+                    format!("{:.0}ms", c.mean_latency_ms),
+                    detail,
+                ]
+            } else {
+                [
+                    c.case_id.as_str().to_owned(),
+                    status_badge,
+                    format!("{}/{}", c.passed_trials, c.completed_trials),
+                    format!("{}/{}", c.passed_checks, c.total_checks),
+                    format!("{:.0}ms", c.mean_latency_ms),
+                    format!("{:.0}", c.mean_total_tokens),
+                    detail,
+                ]
+            }
         })
         .collect();
-    crate::output::render_table(
-        ["Case", "Status", "Pass", "TP/FP/FN", "F1", "Time", "Detail"],
-        case_rows,
-        &[2, 3, 4, 5],
-    )
+    let headers = if show_review {
+        ["Case", "Status", "Pass", "TP/FP/FN", "F1", "Time", "Detail"]
+    } else {
+        [
+            "Case", "Status", "Pass", "Checks", "Time", "Tokens", "Detail",
+        ]
+    };
+    crate::output::render_table(headers, case_rows, &[2, 3, 4, 5])
 }
 
 fn first_case_failure_detail(result: &SuiteRunResult, case_id: &CaseId) -> String {
@@ -1901,6 +1998,7 @@ mod tests {
             tags: Vec::new(),
             trials: None,
             after: None,
+            memory_mb: None,
             assertions: Vec::new(),
         };
         let ctx = SharedRunContext {

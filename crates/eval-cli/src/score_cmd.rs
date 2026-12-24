@@ -389,6 +389,7 @@ fn resolve_cli_suite_case(report_path: &Path, args: &ScoreArgs) -> Result<SuiteC
             tags: Vec::new(),
             trials: None,
             after: None,
+            memory_mb: None,
             assertions: Vec::new(),
         }
     };

@@ -524,22 +524,113 @@ const fn short_event_label(event: &LogEvent) -> &'static str {
     }
 }
 
-fn render_suite_ab_kpi_cards(
-    ba: &eval_core::suite::SuiteAggregate,
-    ca: &eval_core::suite::SuiteAggregate,
-) -> String {
-    let f1_delta = ca.f1 - ba.f1;
-    let prec_delta = ca.precision - ba.precision;
-    let rec_delta = ca.recall - ba.recall;
-    let false_alarm_delta = (ca.clean_pr_false_alarm_rate - ba.clean_pr_false_alarm_rate) * 100.0;
+fn suite_trial_and_check_counts(suite: &SuiteRunResult) -> (u32, u32, u32, u32) {
+    let mut passed_trials = 0u32;
+    let mut completed_trials = 0u32;
+    let mut passed_checks = 0u32;
+    let mut total_checks = 0u32;
+    for case in &suite.cases {
+        passed_trials = passed_trials.saturating_add(case.passed_trials);
+        completed_trials = completed_trials.saturating_add(case.completed_trials);
+        passed_checks = passed_checks.saturating_add(case.passed_checks);
+        total_checks = total_checks.saturating_add(case.total_checks);
+    }
+    (passed_trials, completed_trials, passed_checks, total_checks)
+}
+
+fn render_app_ab_kpi_cards(base: &SuiteRunResult, cand: &SuiteRunResult) -> String {
+    let ba = &base.aggregate;
+    let ca = &cand.aggregate;
+    let (bp, bc, bpc, btc) = suite_trial_and_check_counts(base);
+    let (cp, cc, cpc, ctc) = suite_trial_and_check_counts(cand);
+    let b_rate = if bc == 0 {
+        0.0
+    } else {
+        f64::from(bp) / f64::from(bc) * 100.0
+    };
+    let c_rate = if cc == 0 {
+        0.0
+    } else {
+        f64::from(cp) / f64::from(cc) * 100.0
+    };
+    let rate_delta = c_rate - b_rate;
+    let checks_delta = i64::from(cpc).saturating_sub(i64::from(bpc));
     let lat_delta = ca.mean_latency_ms - ba.mean_latency_ms;
     let tok_delta = ca.mean_total_tokens - ba.mean_total_tokens;
     let tool_delta = ca.mean_tool_calls - ba.mean_tool_calls;
     let refused_delta = signed_delta(ba.total_refused_tool_calls, ca.total_refused_tool_calls);
     let nc_delta = signed_delta(ba.non_completed_trials, ca.non_completed_trials);
-
     let pass_at_k_card = format_opt_metric_card("pass@k", ba.mean_pass_at_k, ca.mean_pass_at_k);
     let pass_pow_k_card = format_opt_metric_card("pass^k", ba.mean_pass_pow_k, ca.mean_pass_pow_k);
+
+    format!(
+        concat!(
+            r#"<div class="card"><div class="kpi-label">Pass Rate</div><div class="kpi-value">{b_rate:.1}% &rarr; {c_rate:.1}%</div><div class="kpi-sub">delta {rate_delta:+.1}pp ({bp}/{bc} &rarr; {cp}/{cc})</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Checks</div><div class="kpi-value">{bpc}/{btc} &rarr; {cpc}/{ctc}</div><div class="kpi-sub">delta {checks_delta:+} passed</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Avg Latency</div><div class="kpi-value">{blat:.1}ms &rarr; {clat:.1}ms</div><div class="kpi-sub">delta {dlat:+.1} ms</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Mean Tokens</div><div class="kpi-value">{btok:.0} &rarr; {ctok:.0}</div><div class="kpi-sub">delta {dtok:+.0} (prompt {bptok:.0} &rarr; {cptok:.0})</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Tool Calls</div><div class="kpi-value">{btools:.1} &rarr; {ctools:.1}</div><div class="kpi-sub">delta {dtools:+.1} / trial</div></div>"#,
+            r#"<div class="card"><div class="kpi-label">Refused Tools</div><div class="kpi-value">{bref} &rarr; {cref}</div><div class="kpi-sub">delta {dref:+}</div></div>"#,
+            "{pass_at_k_card}",
+            "{pass_pow_k_card}",
+            r#"<div class="card"><div class="kpi-label">Non-Completed Trials</div><div class="kpi-value">{bnc} &rarr; {cnc}</div><div class="kpi-sub">delta {dnc:+} (fail-closed)</div></div>"#
+        ),
+        b_rate = b_rate,
+        c_rate = c_rate,
+        rate_delta = rate_delta,
+        bp = bp,
+        bc = bc,
+        cp = cp,
+        cc = cc,
+        bpc = bpc,
+        btc = btc,
+        cpc = cpc,
+        ctc = ctc,
+        checks_delta = checks_delta,
+        blat = ba.mean_latency_ms,
+        clat = ca.mean_latency_ms,
+        dlat = lat_delta,
+        btok = ba.mean_total_tokens,
+        ctok = ca.mean_total_tokens,
+        dtok = tok_delta,
+        bptok = ba.mean_prompt_tokens,
+        cptok = ca.mean_prompt_tokens,
+        btools = ba.mean_tool_calls,
+        ctools = ca.mean_tool_calls,
+        dtools = tool_delta,
+        bref = ba.total_refused_tool_calls,
+        cref = ca.total_refused_tool_calls,
+        dref = refused_delta,
+        pass_at_k_card = pass_at_k_card,
+        pass_pow_k_card = pass_pow_k_card,
+        bnc = ba.non_completed_trials,
+        cnc = ca.non_completed_trials,
+        dnc = nc_delta,
+    )
+}
+
+fn render_suite_ab_kpi_cards(
+    base: &SuiteRunResult,
+    cand: &SuiteRunResult,
+    show_review: bool,
+) -> String {
+    if !show_review {
+        return render_app_ab_kpi_cards(base, cand);
+    }
+    let ba = &base.aggregate;
+    let ca = &cand.aggregate;
+    let lat_delta = ca.mean_latency_ms - ba.mean_latency_ms;
+    let tok_delta = ca.mean_total_tokens - ba.mean_total_tokens;
+    let tool_delta = ca.mean_tool_calls - ba.mean_tool_calls;
+    let refused_delta = signed_delta(ba.total_refused_tool_calls, ca.total_refused_tool_calls);
+    let nc_delta = signed_delta(ba.non_completed_trials, ca.non_completed_trials);
+    let pass_at_k_card = format_opt_metric_card("pass@k", ba.mean_pass_at_k, ca.mean_pass_at_k);
+    let pass_pow_k_card = format_opt_metric_card("pass^k", ba.mean_pass_pow_k, ca.mean_pass_pow_k);
+
+    let f1_delta = ca.f1 - ba.f1;
+    let prec_delta = ca.precision - ba.precision;
+    let rec_delta = ca.recall - ba.recall;
+    let false_alarm_delta = (ca.clean_pr_false_alarm_rate - ba.clean_pr_false_alarm_rate) * 100.0;
 
     format!(
         concat!(
@@ -600,8 +691,28 @@ fn render_suite_ab_html(
 ) -> String {
     let ba = &base.aggregate;
     let ca = &cand.aggregate;
-    let kpi_cards = render_suite_ab_kpi_cards(ba, ca);
-    let case_rows = render_suite_case_diff_rows(&base.cases, &cand.cases);
+    let show_review = base.show_review_metrics() || cand.show_review_metrics();
+    let kpi_cards = render_suite_ab_kpi_cards(base, cand, show_review);
+    let case_rows = render_suite_case_diff_rows(&base.cases, &cand.cases, show_review);
+    let table_head = if show_review {
+        concat!(
+            "<th>Case</th>",
+            "<th>TP / FP / FN Delta</th>",
+            "<th>Verdict</th>",
+            "<th>Checks</th>",
+            "<th>Trial Stability</th>",
+            "<th>Tokens / Tools</th>",
+            "<th>Latency</th>"
+        )
+    } else {
+        concat!(
+            "<th>Case</th>",
+            "<th>Checks</th>",
+            "<th>Trial Stability</th>",
+            "<th>Tokens / Tools</th>",
+            "<th>Latency</th>"
+        )
+    };
     let gallery_section =
         render_artifact_gallery_section(&base.trials, &cand.trials, base_dir, cand_dir);
 
@@ -633,13 +744,7 @@ fn render_suite_ab_html(
     <table>
       <thead>
         <tr>
-          <th>Case</th>
-          <th>TP / FP / FN Delta</th>
-          <th>Verdict</th>
-          <th>Checks</th>
-          <th>Trial Stability</th>
-          <th>Tokens / Tools</th>
-          <th>Latency</th>
+          {table_head}
         </tr>
       </thead>
       <tbody>{case_rows}</tbody>
@@ -676,6 +781,7 @@ fn format_opt_metric_card(label: &str, base: Option<f64>, cand: Option<f64>) -> 
 fn render_suite_case_diff_rows(
     base_cases: &[SuiteCaseSummary],
     cand_cases: &[SuiteCaseSummary],
+    show_review: bool,
 ) -> String {
     let base_map: BTreeMap<&str, &SuiteCaseSummary> =
         base_cases.iter().map(|c| (c.case_id.as_str(), c)).collect();
@@ -684,42 +790,14 @@ fn render_suite_case_diff_rows(
     let all_ids: BTreeSet<&str> = base_map.keys().chain(cand_map.keys()).copied().collect();
 
     if all_ids.is_empty() {
-        return r#"<tr><td colspan="7">No cases in suite results.</td></tr>"#.to_owned();
+        let cols = if show_review { 7 } else { 5 };
+        return format!(r#"<tr><td colspan="{cols}">No cases in suite results.</td></tr>"#);
     }
 
     let mut out = String::new();
     for id in all_ids {
         let b = base_map.get(id).copied();
         let c = cand_map.get(id).copied();
-
-        let delta_hits = signed_delta(b.map_or(0, |x| x.tp), c.map_or(0, |x| x.tp));
-        let delta_false_pos = signed_delta(b.map_or(0, |x| x.fp), c.map_or(0, |x| x.fp));
-        let delta_misses = signed_delta(b.map_or(0, |x| x.fn_count), c.map_or(0, |x| x.fn_count));
-        let tp_fp_fn = format!(
-            "{}/{}/{} &rarr; {}/{}/{} ({delta_hits:+}/{delta_false_pos:+}/{delta_misses:+})",
-            b.map_or(0, |x| x.tp),
-            b.map_or(0, |x| x.fp),
-            b.map_or(0, |x| x.fn_count),
-            c.map_or(0, |x| x.tp),
-            c.map_or(0, |x| x.fp),
-            c.map_or(0, |x| x.fn_count),
-        );
-
-        let b_verdict = b.and_then(|x| x.last_verdict);
-        let c_verdict = c.and_then(|x| x.last_verdict);
-        let verdict_flipped = b_verdict != c_verdict;
-        let verdict_cell = if verdict_flipped {
-            format!(
-                r#"<span class="badge badge-del">{} &rarr; {}</span>"#,
-                format_verdict(b_verdict),
-                format_verdict(c_verdict)
-            )
-        } else {
-            format!(
-                r#"<span class="badge badge-eq">{}</span>"#,
-                format_verdict(c_verdict)
-            )
-        };
 
         let b_g1 = b.is_some_and(|x| x.gate1_all_passed);
         let c_g1 = c.is_some_and(|x| x.gate1_all_passed);
@@ -760,11 +838,53 @@ fn render_suite_case_diff_rows(
             ""
         };
 
-        let _ = write!(
-            out,
-            r#"<tr class="{row_cls}"><td class="mono">{id}</td><td class="mono">{tp_fp_fn}</td><td>{verdict_cell}</td><td>{g1_badge}</td><td class="mono">{stability}</td><td class="mono">{tok_tools_cell}</td><td class="mono">{lat_cell}</td></tr>"#,
-            id = escape_html(id),
-        );
+        if show_review {
+            let delta_hits = signed_delta(b.map_or(0, |x| x.tp), c.map_or(0, |x| x.tp));
+            let delta_false_pos = signed_delta(b.map_or(0, |x| x.fp), c.map_or(0, |x| x.fp));
+            let delta_misses =
+                signed_delta(b.map_or(0, |x| x.fn_count), c.map_or(0, |x| x.fn_count));
+            let tp_fp_fn = format!(
+                "{}/{}/{} &rarr; {}/{}/{} ({delta_hits:+}/{delta_false_pos:+}/{delta_misses:+})",
+                b.map_or(0, |x| x.tp),
+                b.map_or(0, |x| x.fp),
+                b.map_or(0, |x| x.fn_count),
+                c.map_or(0, |x| x.tp),
+                c.map_or(0, |x| x.fp),
+                c.map_or(0, |x| x.fn_count),
+            );
+            let b_verdict = b.and_then(|x| x.last_verdict);
+            let c_verdict = c.and_then(|x| x.last_verdict);
+            let verdict_cell = if b_verdict == c_verdict {
+                format!(
+                    r#"<span class="badge badge-eq">{}</span>"#,
+                    format_verdict(c_verdict)
+                )
+            } else {
+                format!(
+                    r#"<span class="badge badge-del">{} &rarr; {}</span>"#,
+                    format_verdict(b_verdict),
+                    format_verdict(c_verdict)
+                )
+            };
+            let _ = write!(
+                out,
+                r#"<tr class="{row_cls}"><td class="mono">{id}</td><td class="mono">{tp_fp_fn}</td><td>{verdict_cell}</td><td>{g1_badge}</td><td class="mono">{stability}</td><td class="mono">{tok_tools_cell}</td><td class="mono">{lat_cell}</td></tr>"#,
+                id = escape_html(id),
+            );
+        } else {
+            let checks_cell = format!(
+                "{g1_badge} <span class=\"mono\">{}/{} &rarr; {}/{}</span>",
+                b.map_or(0, |x| x.passed_checks),
+                b.map_or(0, |x| x.total_checks),
+                c.map_or(0, |x| x.passed_checks),
+                c.map_or(0, |x| x.total_checks),
+            );
+            let _ = write!(
+                out,
+                r#"<tr class="{row_cls}"><td class="mono">{id}</td><td>{checks_cell}</td><td class="mono">{stability}</td><td class="mono">{tok_tools_cell}</td><td class="mono">{lat_cell}</td></tr>"#,
+                id = escape_html(id),
+            );
+        }
     }
     out
 }
