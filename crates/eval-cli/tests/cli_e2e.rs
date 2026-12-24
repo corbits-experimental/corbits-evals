@@ -2110,3 +2110,94 @@ esac
     assert_eq!(out.pointer("/cases/0/passed_trials"), Some(&Value::from(1)));
     Ok(())
 }
+
+#[test]
+fn cli_run_persists_relative_and_absolute_artifacts_for_report_and_warns_missing() -> TestResult {
+    const TINY_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let dir = TempDir::new()?;
+    let results_dir = dir.path().join("results");
+    let outside_dir = dir.path().join("outside");
+    let state_dir = dir.path().join("seed-state");
+    fs::create_dir_all(&results_dir)?;
+    fs::create_dir_all(&outside_dir)?;
+    fs::create_dir_all(&state_dir)?;
+
+    let seed_png = dir.path().join("seed.png");
+    fs::write(&seed_png, TINY_PNG)?;
+    let abs_png = outside_dir.join("external-shot.png");
+    let state_str = state_dir.to_str().ok_or("bad state dir")?;
+    let suite_path = dir.path().join("artifact-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "artifact-persist",
+            "cases": [
+                { "id": "img-case", "state_dir": state_str, "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                { "id": "missing-case", "state_dir": state_str, "assertions": [{ "kind": "exit_code", "expected": 0 }] }
+            ]
+        })
+        .to_string(),
+    )?;
+
+    let script = dir.path().join("emit_artifacts.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\nif [ \"$CEVAL_CASE_ID\" = \"missing-case\" ]; then\n  printf '{{\"artifacts\": [\"artifacts/does-not-exist.png\"]}}\\n' > \"$CEVAL_OUTPUT_FILE\"\n  exit 0\nfi\nmkdir -p artifacts\nrel=\"artifacts/${{CEVAL_CASE_ID}}-t${{CEVAL_TRIAL}}.png\"\ncp \"{}\" \"$rel\"\ncp \"{}\" \"{}\"\nprintf '{{\"artifacts\": [\"%s\", \"{}\"]}}\\n' \"$rel\" > \"$CEVAL_OUTPUT_FILE\"\n",
+            seed_png.display(),
+            seed_png.display(),
+            abs_png.display(),
+            abs_png.display(),
+        ),
+    )?;
+    let cmd = format!("sh {}", script.to_str().ok_or("bad script")?);
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+    let base_out = results_dir.join("base.json");
+    let cand_out = results_dir.join("cand.json");
+    let base_str = base_out.to_str().ok_or("bad base")?;
+    let cand_str = cand_out.to_str().ok_or("bad cand")?;
+    let expected_warn =
+        "warning: missing artifact for missing-case trial 1: artifacts/does-not-exist.png";
+
+    let base_run = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", &cmd, "--out", base_str])
+        .output()?;
+    assert!(base_run.status.success());
+    assert!(String::from_utf8_lossy(&base_run.stderr).contains(expected_warn));
+    assert!(String::from_utf8_lossy(&base_run.stdout).contains(expected_warn));
+
+    let cand_run = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", &cmd, "--out", cand_str, "--json"])
+        .output()?;
+    assert!(cand_run.status.success());
+    assert!(String::from_utf8_lossy(&cand_run.stderr).contains(expected_warn));
+
+    for stem in ["base-artifacts", "cand-artifacts"] {
+        let art_dir = results_dir.join(stem);
+        assert!(art_dir.join("img-case-t1-0-img-case-t1.png").is_file());
+        assert!(art_dir.join("img-case-t1-1-external-shot.png").is_file());
+    }
+
+    let html_path = results_dir.join("diff.html");
+    let rep_out = scrubbed_cmd()
+        .args([
+            "report",
+            "--suite-base",
+            base_str,
+            "--suite-cand",
+            cand_str,
+            "--out",
+            html_path.to_str().ok_or("bad html")?,
+        ])
+        .output()?;
+    assert!(rep_out.status.success());
+    let html = fs::read_to_string(&html_path)?;
+    assert_eq!(html.matches("data:image/png;base64,").count(), 4);
+    Ok(())
+}

@@ -125,6 +125,7 @@ struct SharedRunContext {
     repo_cache_dir: PathBuf,
     cmd_template: String,
     timeout_ms: u64,
+    out_path: Option<PathBuf>,
     system_one: Option<SystemOneClient>,
     inference: Option<InferenceClient>,
     judge_model: String,
@@ -150,7 +151,8 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     });
     let ctx = Arc::new(build_run_context(args)?);
 
-    let trial_results = run_all_trials(&manifest.cases, args.trials, args.concurrency, ctx).await?;
+    let (trial_results, artifact_warnings) =
+        run_all_trials(&manifest.cases, args.trials, args.concurrency, ctx).await?;
 
     let suite_name = if manifest.name.is_empty() {
         args.suite
@@ -203,7 +205,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
         let rendered = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
         println!("{rendered}");
     } else {
-        print_suite_summary(&result);
+        print_suite_summary(&result, &artifact_warnings);
     }
 
     enforce_run_gates(&result, args.allow_failures)
@@ -309,6 +311,7 @@ fn build_run_context(args: &RunArgs) -> Result<SharedRunContext, String> {
             .unwrap_or_else(default_repo_cache_dir),
         cmd_template: args.cmd.clone(),
         timeout_ms: args.timeout_secs.saturating_mul(1_000),
+        out_path: args.out.clone(),
         system_one: build_system_one_client_opts(
             args.system_one_url.as_deref(),
             args.system_one_key_env.as_deref(),
@@ -331,7 +334,7 @@ async fn run_all_trials(
     trials: u32,
     concurrency: usize,
     ctx: Arc<SharedRunContext>,
-) -> Result<Vec<CaseTrialResult>, String> {
+) -> Result<(Vec<CaseTrialResult>, Vec<String>), String> {
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(
         cases
@@ -355,13 +358,15 @@ async fn run_all_trials(
     }
 
     let mut trial_results = Vec::with_capacity(handles.len());
+    let mut warnings = Vec::new();
     for handle in handles {
-        let res = handle
+        let (res, trial_warnings) = handle
             .await
             .map_err(|e| format!("trial task panicked or cancelled: {e}"))??;
         trial_results.push(res);
+        warnings.extend(trial_warnings);
     }
-    Ok(trial_results)
+    Ok((trial_results, warnings))
 }
 
 fn enforce_run_gates(result: &SuiteRunResult, allow_failures: bool) -> Result<(), String> {
@@ -416,20 +421,26 @@ async fn execute_single_trial(
     case: &SuiteCase,
     trial: u32,
     ctx: &SharedRunContext,
-) -> Result<CaseTrialResult, String> {
+) -> Result<(CaseTrialResult, Vec<String>), String> {
     let trial_dir = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
     let output_file = trial_dir.path().join("triage-report.json");
     let state_dir = match prepare_trial_state_dir(case, &ctx.suite_dir, trial_dir.path()) {
         Ok(dir) => dir,
         Err(err) => {
-            return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+            return Ok((
+                score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                Vec::new(),
+            ));
         }
     };
 
     let source_repo = match resolve_trial_source_repo(case, ctx).await {
         Ok(repo) => repo,
         Err(err) => {
-            return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+            return Ok((
+                score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                Vec::new(),
+            ));
         }
     };
 
@@ -437,14 +448,20 @@ async fn execute_single_trial(
         match prepare_trial_repo(source_repo.as_deref(), case, trial_dir.path()).await {
             Ok(dir) => dir,
             Err(err) => {
-                return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+                return Ok((
+                    score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                    Vec::new(),
+                ));
             }
         };
 
     let mut sim_opt = match start_trial_sim(source_repo.as_deref(), case, &ctx.suite_dir).await {
         Ok(sim) => sim,
         Err(err) => {
-            return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+            return Ok((
+                score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                Vec::new(),
+            ));
         }
     };
 
@@ -474,41 +491,167 @@ async fn execute_single_trial(
         None => None,
     };
 
-    if is_generic_case(case) {
-        let work_dir = work_repo_dir.as_deref().or(state_dir.as_deref());
-        return Ok(score_generic_subject_outcome(
-            case,
-            trial,
-            work_dir,
-            &subject_out,
-            &output_file,
-        ));
-    }
+    let work_dir = work_repo_dir
+        .as_deref()
+        .or_else(|| state_dir.as_deref().filter(|p| p.is_dir()));
 
-    let (report, status_override, error) = decode_subject_outcome(&subject_out, &output_file);
-    let judge_cfg = if ctx.system_one.is_some() || ctx.inference.is_some() {
-        Some(JudgeConfig {
-            system_one: ctx.system_one.as_ref(),
-            inference: ctx.inference.as_ref(),
-            judge_model: &ctx.judge_model,
-            pair_cache: ctx.pair_cache.as_ref(),
-        })
+    let mut trial_result = if is_generic_case(case) {
+        score_generic_subject_outcome(case, trial, work_dir, &subject_out, &output_file)
     } else {
-        None
+        let (report, status_override, error) = decode_subject_outcome(&subject_out, &output_file);
+        let judge_cfg = if ctx.system_one.is_some() || ctx.inference.is_some() {
+            Some(JudgeConfig {
+                system_one: ctx.system_one.as_ref(),
+                inference: ctx.inference.as_ref(),
+                judge_model: &ctx.judge_model,
+                pair_cache: ctx.pair_cache.as_ref(),
+            })
+        } else {
+            None
+        };
+
+        score_triage_case(ScoreTriageCaseParams {
+            case,
+            report: &report,
+            status_override,
+            state_before: state_before.as_ref(),
+            state_after: state_after.as_ref(),
+            judge: judge_cfg,
+            trial,
+            latency_ms: subject_out.duration_ms,
+            error,
+        })
+        .await?
     };
 
-    score_triage_case(ScoreTriageCaseParams {
-        case,
-        report: &report,
-        status_override,
-        state_before: state_before.as_ref(),
-        state_after: state_after.as_ref(),
-        judge: judge_cfg,
-        trial,
-        latency_ms: subject_out.duration_ms,
-        error,
-    })
-    .await
+    // Persist artifacts while `trial_dir` is still alive on disk.
+    let warnings = persist_trial_artifacts(&mut trial_result, work_dir, ctx.out_path.as_deref());
+    Ok((trial_result, warnings))
+}
+
+fn persist_trial_artifacts(
+    trial_result: &mut CaseTrialResult,
+    work_dir: Option<&Path>,
+    out_path: Option<&Path>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let out_parent = out_path.map(|p| match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    });
+    let safe_case_id = sanitize_filename_part(trial_result.case_id.as_str());
+
+    for (idx, raw) in trial_result.artifacts.iter_mut().enumerate() {
+        let trimmed = raw.trim();
+        let src = if trimmed.is_empty() {
+            None
+        } else {
+            resolve_artifact_source(trimmed, work_dir, out_parent)
+        };
+        let Some(src_path) = src else {
+            let msg = format!(
+                "warning: missing artifact for {} trial {}: {raw}",
+                trial_result.case_id, trial_result.trial
+            );
+            eprintln!("{msg}");
+            warnings.push(msg);
+            continue;
+        };
+
+        let Some(out_file) = out_path else {
+            continue;
+        };
+        let parent = out_parent.unwrap_or_else(|| Path::new("."));
+        let out_stem = out_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("suite");
+        let dir_name = format!("{out_stem}-artifacts");
+        let dest_dir = parent.join(&dir_name);
+        if let Err(err) = std::fs::create_dir_all(&dest_dir) {
+            let msg = format!(
+                "warning: failed to persist artifact for {} trial {}: {raw} ({err})",
+                trial_result.case_id, trial_result.trial
+            );
+            eprintln!("{msg}");
+            warnings.push(msg);
+            continue;
+        }
+
+        let raw_filename = src_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact");
+        let safe_filename = sanitize_filename_part(raw_filename);
+        let dest_name = format!(
+            "{safe_case_id}-t{}-{idx}-{safe_filename}",
+            trial_result.trial
+        );
+        let dest_path = dest_dir.join(&dest_name);
+        let same_file = src_path
+            .canonicalize()
+            .ok()
+            .zip(dest_path.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_file && let Err(err) = std::fs::copy(&src_path, &dest_path) {
+            let msg = format!(
+                "warning: failed to persist artifact for {} trial {}: {raw} ({err})",
+                trial_result.case_id, trial_result.trial
+            );
+            eprintln!("{msg}");
+            warnings.push(msg);
+            continue;
+        }
+        *raw = format!("{dir_name}/{dest_name}");
+    }
+    warnings
+}
+
+fn resolve_artifact_source(
+    raw: &str,
+    work_dir: Option<&Path>,
+    out_parent: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    if let Some(wd) = work_dir {
+        let candidate = wd.join(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    } else if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(parent) = out_parent {
+        let candidate = parent.join(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sanitize_filename_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "artifact".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 async fn resolve_trial_source_repo(
@@ -1029,7 +1172,7 @@ fn substitute_command_template(template: &str) -> String {
     rendered
 }
 
-fn print_suite_summary(result: &SuiteRunResult) {
+fn print_suite_summary(result: &SuiteRunResult, warnings: &[String]) {
     let agg = &result.aggregate;
     let passed_trials = result.trials.iter().filter(|t| t.passed).count();
     let failed_trials = result.trials.len().saturating_sub(passed_trials);
@@ -1096,8 +1239,12 @@ fn print_suite_summary(result: &SuiteRunResult) {
     append_suite_optional_rows(&mut rows, result);
 
     let table = render_suite_case_table(result);
+    let mut blocks = vec![table];
+    if !warnings.is_empty() {
+        blocks.push(warnings.join("\n"));
+    }
     let title = format!("Suite Run: {}", result.suite_name);
-    println!("{}", crate::output::render_card(&title, &rows, &[table]));
+    println!("{}", crate::output::render_card(&title, &rows, &blocks));
 }
 
 fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &SuiteRunResult) {
@@ -1312,6 +1459,7 @@ mod tests {
             repo_cache_dir: std::env::temp_dir().join("ceval-test-unused-cache"),
             cmd_template: "true".to_owned(),
             timeout_ms: 5_000,
+            out_path: None,
             system_one: None,
             inference: None,
             judge_model: "test-model".to_owned(),
