@@ -2051,3 +2051,62 @@ fn cli_run_displays_failure_reason_in_terminal_output() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_run_preserves_in_tree_symlinks_in_state_dir_copy() -> TestResult {
+    let dir = TempDir::new()?;
+    let st = dir.path().join("st");
+    fs::create_dir_all(st.join("app"))?;
+    fs::create_dir_all(st.join("ws"))?;
+    fs::write(st.join("app/f"), "ok")?;
+
+    let canonical_st = fs::canonicalize(&st)?;
+    std::os::unix::fs::symlink("../app", st.join("ws/app"))?;
+    std::os::unix::fs::symlink(canonical_st.join("app"), st.join("ws/abs_app"))?;
+
+    let suite_path = dir.path().join("symlink-state-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "symlink-state",
+            "cases": [{
+                "id": "symlink-case",
+                "state_dir": st.to_str().ok_or("bad st path")?,
+                "assertions": [{ "kind": "exit_code", "expected": 0 }]
+            }]
+        })
+        .to_string(),
+    )?;
+
+    let check_script = dir.path().join("check_symlinks.sh");
+    fs::write(
+        &check_script,
+        r#"#!/bin/sh
+set -eu
+[ -L ws/app ]
+[ -L ws/abs_app ]
+[ "$(cat ws/app/f)" = "ok" ]
+[ "$(cat ws/abs_app/f)" = "ok" ]
+target="$(readlink ws/abs_app)"
+case "$target" in
+  "$CEVAL_STATE_DIR"/*) ;;
+  *)
+    echo "abs_app target escaped trial state_dir: $target (expected under $CEVAL_STATE_DIR)" >&2
+    exit 1
+    ;;
+esac
+"#,
+    )?;
+    let cmd = format!("sh {}", check_script.to_str().ok_or("bad script path")?);
+
+    let out = run_json_cli(&[
+        "run",
+        suite_path.to_str().ok_or("bad suite path")?,
+        "--cmd",
+        &cmd,
+        "--json",
+    ])?;
+    assert_eq!(out.pointer("/cases/0/passed_trials"), Some(&Value::from(1)));
+    Ok(())
+}

@@ -568,8 +568,6 @@ fn copy_dir_isolated(src: &Path, dest: &Path) -> Result<(), String> {
         )
     })?;
     let mut stack = vec![(canonical_root.clone(), dest.to_path_buf())];
-    let mut visited_dirs = BTreeSet::new();
-    visited_dirs.insert(canonical_root.clone());
 
     while let Some((cur_src, cur_dst)) = stack.pop() {
         let entries = std::fs::read_dir(&cur_src)
@@ -579,13 +577,7 @@ fn copy_dir_isolated(src: &Path, dest: &Path) -> Result<(), String> {
                 .map_err(|e| format!("failed to read entry in {}: {e}", cur_src.display()))?;
             let entry_path = entry.path();
             let dst_path = cur_dst.join(entry.file_name());
-            copy_state_entry(
-                &canonical_root,
-                &entry_path,
-                &dst_path,
-                &mut visited_dirs,
-                &mut stack,
-            )?;
+            copy_state_entry(&canonical_root, dest, &entry_path, &dst_path, &mut stack)?;
         }
     }
     Ok(())
@@ -593,56 +585,17 @@ fn copy_dir_isolated(src: &Path, dest: &Path) -> Result<(), String> {
 
 fn copy_state_entry(
     canonical_root: &Path,
+    dst_root: &Path,
     entry_path: &Path,
     dst_path: &Path,
-    visited_dirs: &mut BTreeSet<PathBuf>,
     stack: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(entry_path)
         .map_err(|e| format!("failed to stat {}: {e}", entry_path.display()))?;
     let ft = meta.file_type();
     if ft.is_symlink() {
-        let target = std::fs::canonicalize(entry_path).map_err(|e| {
-            format!(
-                "state_dir symlink {} cannot be resolved: {e}",
-                entry_path.display()
-            )
-        })?;
-        if !target.starts_with(canonical_root) {
-            return Err(format!(
-                "state_dir symlink {} escapes source directory {}",
-                entry_path.display(),
-                canonical_root.display()
-            ));
-        }
-        if target.is_dir() {
-            if !visited_dirs.insert(target.clone()) {
-                return Err(format!(
-                    "state_dir symlink {} creates a directory cycle",
-                    entry_path.display()
-                ));
-            }
-            std::fs::create_dir_all(dst_path)
-                .map_err(|e| format!("failed to create directory {}: {e}", dst_path.display()))?;
-            stack.push((target, dst_path.to_path_buf()));
-        } else if target.is_file() {
-            std::fs::copy(&target, dst_path).map_err(|e| {
-                format!(
-                    "failed to copy symlink target {} to {}: {e}",
-                    target.display(),
-                    dst_path.display()
-                )
-            })?;
-        } else {
-            return Err(format!(
-                "state_dir symlink {} points to unsupported file type",
-                entry_path.display()
-            ));
-        }
+        copy_state_symlink(canonical_root, dst_root, entry_path, dst_path)?;
     } else if ft.is_dir() {
-        let canon_dir = std::fs::canonicalize(entry_path)
-            .map_err(|e| format!("failed to canonicalize {}: {e}", entry_path.display()))?;
-        visited_dirs.insert(canon_dir);
         std::fs::create_dir_all(dst_path)
             .map_err(|e| format!("failed to create directory {}: {e}", dst_path.display()))?;
         stack.push((entry_path.to_path_buf(), dst_path.to_path_buf()));
@@ -661,6 +614,62 @@ fn copy_state_entry(
         ));
     }
     Ok(())
+}
+
+fn copy_state_symlink(
+    canonical_root: &Path,
+    dst_root: &Path,
+    entry_path: &Path,
+    dst_path: &Path,
+) -> Result<(), String> {
+    let resolved = std::fs::canonicalize(entry_path).map_err(|e| {
+        format!(
+            "state_dir symlink {} cannot be resolved: {e}",
+            entry_path.display()
+        )
+    })?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(format!(
+            "state_dir symlink {} escapes source directory {}",
+            entry_path.display(),
+            canonical_root.display()
+        ));
+    }
+    let raw_target = std::fs::read_link(entry_path)
+        .map_err(|e| format!("failed to read symlink {}: {e}", entry_path.display()))?;
+    let link_target = if raw_target.is_absolute() {
+        let rel = resolved.strip_prefix(canonical_root).map_err(|e| {
+            format!(
+                "state_dir symlink {} escapes source directory {}: {e}",
+                entry_path.display(),
+                canonical_root.display()
+            )
+        })?;
+        dst_root.join(rel)
+    } else {
+        raw_target
+    };
+    create_symlink(&link_target, dst_path)
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, link_path).map_err(|e| {
+        format!(
+            "failed to create symlink {} -> {}: {e}",
+            link_path.display(),
+            target.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn create_symlink(target: &Path, link_path: &Path) -> Result<(), String> {
+    Err(format!(
+        "state_dir symlink {} -> {} is unsupported on this platform",
+        link_path.display(),
+        target.display()
+    ))
 }
 
 async fn prepare_trial_repo(
