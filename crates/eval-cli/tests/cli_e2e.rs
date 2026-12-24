@@ -2472,3 +2472,105 @@ fn cli_run_honors_per_case_trials_and_mixed_pass_k_math() -> TestResult {
     assert!(se.is_finite());
     Ok(())
 }
+
+#[test]
+fn cli_run_case_filter_runs_named_subset_against_full_baseline() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("case-filter-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "case-filter",
+            "cases": [
+                { "id": "case-a", "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                { "id": "case-b", "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                { "id": "case-c", "assertions": [{ "kind": "exit_code", "expected": 0 }] }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+    let base_out = dir.path().join("full-base.json");
+    let base_str = base_out.to_str().ok_or("bad base path")?;
+
+    let base_json = run_json_cli(&[
+        "run", suite_str, "--cmd", "true", "--out", base_str, "--json",
+    ])?;
+    assert_eq!(
+        base_json
+            .get("cases")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(3)
+    );
+
+    let subset_out = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--case",
+            "case-a",
+            "--case",
+            "case-c",
+            "--baseline",
+            base_str,
+            "--cmd",
+            "true",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        subset_out.status.success(),
+        "expected exit 0 for --case subset against full baseline, stderr: {}",
+        String::from_utf8_lossy(&subset_out.stderr)
+    );
+    let subset_json: Value = serde_json::from_slice(&subset_out.stdout)?;
+    assert_eq!(
+        subset_json
+            .get("cases")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        subset_json
+            .pointer("/cases/0/case_id")
+            .and_then(Value::as_str),
+        Some("case-a")
+    );
+    assert_eq!(
+        subset_json
+            .pointer("/cases/1/case_id")
+            .and_then(Value::as_str),
+        Some("case-c")
+    );
+    assert_eq!(
+        subset_json.pointer("/baseline_regression/passed"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        subset_json
+            .pointer("/baseline_regression/regressed_cases")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let unknown_out = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--case",
+            "does-not-exist",
+            "--cmd",
+            "true",
+        ])
+        .output()?;
+    assert_eq!(unknown_out.status.code(), Some(1));
+    let unknown_stderr = String::from_utf8_lossy(&unknown_out.stderr);
+    assert!(
+        unknown_stderr.contains("does-not-exist"),
+        "expected unknown case ID in stderr, got: {unknown_stderr}"
+    );
+    Ok(())
+}

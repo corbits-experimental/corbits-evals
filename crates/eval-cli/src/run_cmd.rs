@@ -60,6 +60,9 @@ pub(crate) struct RunArgs {
     /// Filter cases to those matching any requested tag (repeatable or comma-separated).
     #[arg(long = "tag", value_delimiter = ',')]
     pub tags: Vec<String>,
+    /// Filter cases to specific case IDs (repeatable or comma-separated).
+    #[arg(long = "case", value_delimiter = ',')]
+    pub cases: Vec<String>,
     /// Optional path to write the complete `SuiteRunResult` JSON artifact.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -139,14 +142,17 @@ struct SharedRunContext {
 pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     validate_run_args(args)?;
     let has_tag_filter = args.tags.iter().any(|t| !t.trim().is_empty());
+    let has_case_filter = args.cases.iter().any(|c| !c.trim().is_empty());
+    let is_subset_run = has_tag_filter || has_case_filter;
     let loaded_manifest = load_suite_manifest(&args.suite)?;
     validate_case_trials(&loaded_manifest.cases)?;
-    let manifest = filter_manifest_by_tags(loaded_manifest, &args.tags)?;
+    let manifest = filter_manifest_by_cases(loaded_manifest, &args.cases)?;
+    let manifest = filter_manifest_by_tags(manifest, &args.tags)?;
     let played_case_ids: BTreeSet<&CaseId> = manifest.cases.iter().map(|c| &c.id).collect();
     let baseline_suite = load_baseline_suite(args.baseline.as_deref())?;
     let baseline_passed = baseline_suite.as_ref().map(|base| {
         let mut ids = base.passing_case_ids();
-        if has_tag_filter {
+        if is_subset_run {
             ids.retain(|id| played_case_ids.contains(id));
         }
         ids
@@ -189,7 +195,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
             max_latency_ratio: args.max_latency_ratio,
             max_tokens_ratio: args.max_tokens_ratio,
             max_tool_calls_ratio: args.max_tool_calls_ratio,
-            subset_only: has_tag_filter,
+            subset_only: is_subset_run,
         };
         let summary = evaluate_suite_baseline(base, &result, &policy);
         if !summary.passed {
@@ -254,6 +260,36 @@ fn validate_case_trials(cases: &[SuiteCase]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn filter_manifest_by_cases(
+    mut manifest: SuiteManifest,
+    raw_cases: &[String],
+) -> Result<SuiteManifest, String> {
+    let requested: Vec<&str> = raw_cases
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    if requested.is_empty() {
+        return Ok(manifest);
+    }
+    let known: BTreeSet<&str> = manifest.cases.iter().map(|c| c.id.as_str()).collect();
+    let mut unknown: Vec<&str> = Vec::new();
+    for req in &requested {
+        if !known.contains(req) && !unknown.contains(req) {
+            unknown.push(req);
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(format!("unknown --case ID(s): {}", unknown.join(", ")));
+    }
+    let requested_set: BTreeSet<&str> = requested.into_iter().collect();
+    manifest
+        .cases
+        .retain(|case| requested_set.contains(case.id.as_str()));
+    Ok(manifest)
 }
 
 fn filter_manifest_by_tags(
