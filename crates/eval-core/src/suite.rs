@@ -136,6 +136,9 @@ pub struct SuiteBaselinePolicy {
     /// Optional maximum candidate/baseline mean tool calls ratio (for example, `2.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls_ratio: Option<f64>,
+    /// When `true`, compare only cases present in `candidate` against their matching baseline cases.
+    #[serde(default)]
+    pub subset_only: bool,
 }
 
 /// Detailed outcome of comparing a candidate [`SuiteRunResult`] against a baseline [`SuiteRunResult`].
@@ -793,8 +796,8 @@ fn resolve_json_path<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a 
     Some(current)
 }
 
-/// Evaluates per-case pass-rate regressions, `expect_fix` flips, and aggregate resource ratio
-/// budgets for a candidate [`SuiteRunResult`] against a baseline [`SuiteRunResult`].
+/// Evaluates per-case pass-rate regressions, `expect_fix` flips, and suite-wide plus per-case
+/// resource ratio budgets for a candidate [`SuiteRunResult`] against a baseline [`SuiteRunResult`].
 #[must_use]
 pub fn evaluate_suite_baseline(
     baseline: &SuiteRunResult,
@@ -819,13 +822,23 @@ pub fn evaluate_suite_baseline(
         }
     }
 
+    let matched_pairs: Vec<(&SuiteCaseSummary, &SuiteCaseSummary)> = candidate
+        .cases
+        .iter()
+        .filter_map(|cand| {
+            base_cases
+                .get(cand.case_id.as_str())
+                .map(|base| (*base, cand))
+        })
+        .collect();
+
     let mut regressed_cases = Vec::new();
     let mut improved_cases = Vec::new();
     for base in &baseline.cases {
         let base_rate = case_pass_rate(base);
         match cand_cases.get(base.case_id.as_str()) {
             None => {
-                if base_rate > PASS_RATE_EPSILON {
+                if !policy.subset_only && base_rate > PASS_RATE_EPSILON {
                     regressed_cases.push(base.case_id.clone());
                 }
             }
@@ -840,54 +853,31 @@ pub fn evaluate_suite_baseline(
         }
     }
 
-    let baseline_mean_pass_rate = mean_case_pass_rate(&baseline.cases);
-    let candidate_mean_pass_rate = mean_case_pass_rate(&candidate.cases);
+    let (baseline_mean_pass_rate, candidate_mean_pass_rate) = if policy.subset_only {
+        let matched_base: Vec<&SuiteCaseSummary> =
+            matched_pairs.iter().map(|(base, _)| *base).collect();
+        let matched_cand: Vec<&SuiteCaseSummary> =
+            matched_pairs.iter().map(|(_, cand)| *cand).collect();
+        (
+            mean_case_pass_rate_refs(&matched_base),
+            mean_case_pass_rate_refs(&matched_cand),
+        )
+    } else {
+        (
+            mean_case_pass_rate(&baseline.cases),
+            mean_case_pass_rate(&candidate.cases),
+        )
+    };
     let pass_rate_drop = (baseline_mean_pass_rate - candidate_mean_pass_rate).max(0.0);
 
-    let mut expected_fixes_unmet = Vec::new();
-    for case_id in &policy.expect_fix {
-        let Some(base) = base_cases.get(case_id.as_str()) else {
-            expected_fixes_unmet.push(format!("expected fix `{case_id}` not found in baseline"));
-            continue;
-        };
-        if case_is_full_pass(base) {
-            expected_fixes_unmet.push(format!(
-                "expected fix `{case_id}` was already passing 100% in baseline"
-            ));
-            continue;
-        }
-        let Some(cand) = cand_cases.get(case_id.as_str()) else {
-            expected_fixes_unmet.push(format!("expected fix `{case_id}` not found in candidate"));
-            continue;
-        };
-        if !case_is_full_pass(cand) {
-            expected_fixes_unmet.push(format!(
-                "expected fix `{case_id}` did not pass 100% in candidate ({}/{} passed, {} non-completed)",
-                cand.passed_trials, cand.completed_trials, cand.non_completed_trials
-            ));
-        }
-    }
+    let expected_fixes_unmet = check_expected_fixes(&policy.expect_fix, &base_cases, &cand_cases);
 
     let mut budget_violations = Vec::new();
-    check_ratio_budget(
-        "mean_latency_ms",
-        baseline.aggregate.mean_latency_ms,
-        candidate.aggregate.mean_latency_ms,
-        policy.max_latency_ratio,
-        &mut budget_violations,
-    );
-    check_ratio_budget(
-        "mean_total_tokens",
-        baseline.aggregate.mean_total_tokens,
-        candidate.aggregate.mean_total_tokens,
-        policy.max_tokens_ratio,
-        &mut budget_violations,
-    );
-    check_ratio_budget(
-        "mean_tool_calls",
-        baseline.aggregate.mean_tool_calls,
-        candidate.aggregate.mean_tool_calls,
-        policy.max_tool_calls_ratio,
+    check_suite_resource_budgets(
+        baseline,
+        candidate,
+        &matched_pairs,
+        policy,
         &mut budget_violations,
     );
 
@@ -910,6 +900,128 @@ pub fn evaluate_suite_baseline(
     }
 }
 
+fn check_expected_fixes(
+    expect_fix: &[String],
+    base_cases: &BTreeMap<&str, &SuiteCaseSummary>,
+    cand_cases: &BTreeMap<&str, &SuiteCaseSummary>,
+) -> Vec<String> {
+    let mut unmet = Vec::new();
+    for case_id in expect_fix {
+        let Some(base) = base_cases.get(case_id.as_str()) else {
+            unmet.push(format!("expected fix `{case_id}` not found in baseline"));
+            continue;
+        };
+        if case_is_full_pass(base) {
+            unmet.push(format!(
+                "expected fix `{case_id}` was already passing 100% in baseline"
+            ));
+            continue;
+        }
+        let Some(cand) = cand_cases.get(case_id.as_str()) else {
+            unmet.push(format!("expected fix `{case_id}` not found in candidate"));
+            continue;
+        };
+        if !case_is_full_pass(cand) {
+            unmet.push(format!(
+                "expected fix `{case_id}` did not pass 100% in candidate ({}/{} passed, {} non-completed)",
+                cand.passed_trials, cand.completed_trials, cand.non_completed_trials
+            ));
+        }
+    }
+    unmet
+}
+
+fn check_suite_resource_budgets(
+    baseline: &SuiteRunResult,
+    candidate: &SuiteRunResult,
+    matched_pairs: &[(&SuiteCaseSummary, &SuiteCaseSummary)],
+    policy: &SuiteBaselinePolicy,
+    budget_violations: &mut Vec<String>,
+) {
+    let (base_latency, base_tokens, base_tools, cand_latency, cand_tokens, cand_tools) =
+        if policy.subset_only {
+            let (bl, bt, bc) = matched_subset_resource_means(matched_pairs, true);
+            let (cl, ct, cc) = matched_subset_resource_means(matched_pairs, false);
+            (bl, bt, bc, cl, ct, cc)
+        } else {
+            (
+                baseline.aggregate.mean_latency_ms,
+                baseline.aggregate.mean_total_tokens,
+                baseline.aggregate.mean_tool_calls,
+                candidate.aggregate.mean_latency_ms,
+                candidate.aggregate.mean_total_tokens,
+                candidate.aggregate.mean_tool_calls,
+            )
+        };
+
+    check_ratio_budget(
+        "mean_latency_ms",
+        base_latency,
+        cand_latency,
+        policy.max_latency_ratio,
+        budget_violations,
+    );
+    check_ratio_budget(
+        "mean_total_tokens",
+        base_tokens,
+        cand_tokens,
+        policy.max_tokens_ratio,
+        budget_violations,
+    );
+    check_ratio_budget(
+        "mean_tool_calls",
+        base_tools,
+        cand_tools,
+        policy.max_tool_calls_ratio,
+        budget_violations,
+    );
+
+    for (base_case, cand_case) in matched_pairs {
+        let cid = cand_case.case_id.as_str();
+        check_ratio_budget(
+            &format!("case `{cid}` mean_latency_ms"),
+            base_case.mean_latency_ms,
+            cand_case.mean_latency_ms,
+            policy.max_latency_ratio,
+            budget_violations,
+        );
+        check_ratio_budget(
+            &format!("case `{cid}` mean_total_tokens"),
+            base_case.mean_total_tokens,
+            cand_case.mean_total_tokens,
+            policy.max_tokens_ratio,
+            budget_violations,
+        );
+        check_ratio_budget(
+            &format!("case `{cid}` mean_tool_calls"),
+            base_case.mean_tool_calls,
+            cand_case.mean_tool_calls,
+            policy.max_tool_calls_ratio,
+            budget_violations,
+        );
+    }
+}
+
+fn matched_subset_resource_means(
+    matched_pairs: &[(&SuiteCaseSummary, &SuiteCaseSummary)],
+    use_baseline: bool,
+) -> (f64, f64, f64) {
+    if matched_pairs.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let denom = usize_to_f64(matched_pairs.len());
+    let mut latency = 0.0;
+    let mut tokens = 0.0;
+    let mut tools = 0.0;
+    for (base, cand) in matched_pairs {
+        let item = if use_baseline { base } else { cand };
+        latency += item.mean_latency_ms;
+        tokens += item.mean_total_tokens;
+        tools += item.mean_tool_calls;
+    }
+    (latency / denom, tokens / denom, tools / denom)
+}
+
 fn case_pass_rate(summary: &SuiteCaseSummary) -> f64 {
     if summary.completed_trials == 0 {
         0.0
@@ -929,6 +1041,14 @@ fn mean_case_pass_rate(cases: &[SuiteCaseSummary]) -> f64 {
         return 1.0;
     }
     let sum: f64 = cases.iter().map(case_pass_rate).sum();
+    sum / usize_to_f64(cases.len())
+}
+
+fn mean_case_pass_rate_refs(cases: &[&SuiteCaseSummary]) -> f64 {
+    if cases.is_empty() {
+        return 1.0;
+    }
+    let sum: f64 = cases.iter().copied().map(case_pass_rate).sum();
     sum / usize_to_f64(cases.len())
 }
 
@@ -1842,6 +1962,7 @@ id = "broken-case"
             max_latency_ratio: Some(2.0),
             max_tokens_ratio: Some(2.0),
             max_tool_calls_ratio: Some(2.0),
+            subset_only: false,
         };
 
         // Candidate 1: flaky 2/3 vs 2/3, broken 3/3 (fixed!), resources within 2x -> PASS.
@@ -1873,7 +1994,8 @@ id = "broken-case"
         assert!(!summary_fail.passed);
         assert_eq!(summary_fail.regressed_cases, vec![flaky.clone()]);
         assert_eq!(summary_fail.expected_fixes_unmet.len(), 1);
-        assert_eq!(summary_fail.budget_violations.len(), 3);
+        // 3 suite-wide + 3 per-case * 2 matched cases = 9 violations.
+        assert_eq!(summary_fail.budget_violations.len(), 9);
 
         // Candidate 3: non-completed trial fails closed even if completed trials match 2/2.
         let cand_non_comp = run_with(vec![
@@ -1990,5 +2112,161 @@ id = "broken-case"
         let mut zero_base_zero_cand = Vec::new();
         check_ratio_budget("tokens", 0.0, 0.0, Some(2.0), &mut zero_base_zero_cand);
         assert_eq!(zero_base_zero_cand, Vec::<String>::new());
+    }
+
+    #[test]
+    fn baseline_subset_only_ignores_unplayed_cases_and_compares_matched_resources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let full_manifest = SuiteManifest::parse_auto(
+            r#"
+name = "subset-suite"
+
+[[cases]]
+id = "fast-case"
+
+[[cases]]
+id = "slow-case"
+"#,
+        )?;
+        let subset_manifest = SuiteManifest::parse_auto(
+            r#"
+name = "subset-suite"
+
+[[cases]]
+id = "fast-case"
+"#,
+        )?;
+        let fast = full_manifest
+            .cases
+            .first()
+            .ok_or("missing fast")?
+            .id
+            .clone();
+        let slow = full_manifest.cases.get(1).ok_or("missing slow")?.id.clone();
+
+        // Baseline: fast-case is 100ms / 200 tokens, slow-case is 2000ms / 5000 tokens; both pass.
+        let baseline = aggregate_suite_results(
+            "subset-suite".to_owned(),
+            "cmd".to_owned(),
+            &full_manifest,
+            vec![
+                make_generic_trial(&fast, 1, TrialStatus::Completed, true, 100, 200, 2),
+                make_generic_trial(&slow, 1, TrialStatus::Completed, true, 2000, 5000, 10),
+            ],
+            1,
+            None,
+            None,
+        )?;
+
+        // Candidate runs only the `fast-case` subset at 120ms / 220 tokens (within 1.5x of fast-case).
+        let candidate = aggregate_suite_results(
+            "subset-suite".to_owned(),
+            "cmd".to_owned(),
+            &subset_manifest,
+            vec![make_generic_trial(
+                &fast,
+                1,
+                TrialStatus::Completed,
+                true,
+                120,
+                220,
+                2,
+            )],
+            1,
+            None,
+            None,
+        )?;
+
+        let subset_policy = SuiteBaselinePolicy {
+            max_miss: 0,
+            max_drop: 0.0,
+            expect_fix: Vec::new(),
+            max_latency_ratio: Some(1.5),
+            max_tokens_ratio: Some(1.5),
+            max_tool_calls_ratio: Some(1.5),
+            subset_only: true,
+        };
+        let subset_summary = evaluate_suite_baseline(&baseline, &candidate, &subset_policy);
+        assert!(subset_summary.passed);
+        assert_eq!(subset_summary.regressed_cases, Vec::<CaseId>::new());
+        assert_eq!(subset_summary.budget_violations, Vec::<String>::new());
+
+        // Full-suite comparison (subset_only = false) marks unplayed passing slow-case as regressed.
+        let full_policy = SuiteBaselinePolicy {
+            subset_only: false,
+            ..subset_policy
+        };
+        let full_summary = evaluate_suite_baseline(&baseline, &candidate, &full_policy);
+        assert!(!full_summary.passed);
+        assert_eq!(full_summary.regressed_cases, vec![slow]);
+        Ok(())
+    }
+
+    #[test]
+    fn baseline_per_case_ratio_flags_single_slow_case_hidden_by_suite_mean()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = SuiteManifest::parse_auto(
+            r#"
+name = "per-case-budget-suite"
+
+[[cases]]
+id = "case-fast"
+
+[[cases]]
+id = "case-slow"
+"#,
+        )?;
+        let fast = manifest.cases.first().ok_or("missing fast")?.id.clone();
+        let slow = manifest.cases.get(1).ok_or("missing slow")?.id.clone();
+
+        // Baseline suite mean latency = (1000 + 100) / 2 = 550ms.
+        let baseline = aggregate_suite_results(
+            "per-case-budget-suite".to_owned(),
+            "cmd".to_owned(),
+            &manifest,
+            vec![
+                make_generic_trial(&fast, 1, TrialStatus::Completed, true, 1000, 100, 2),
+                make_generic_trial(&slow, 1, TrialStatus::Completed, true, 100, 100, 2),
+            ],
+            1,
+            None,
+            None,
+        )?;
+
+        // Candidate: case-fast drops to 100ms while case-slow regresses 3x to 300ms.
+        // Suite mean latency is (100 + 300) / 2 = 200ms (well below 1.5x of 550ms),
+        // but case-slow alone exceeds 1.5x of its 100ms baseline.
+        let candidate = aggregate_suite_results(
+            "per-case-budget-suite".to_owned(),
+            "cmd".to_owned(),
+            &manifest,
+            vec![
+                make_generic_trial(&fast, 1, TrialStatus::Completed, true, 100, 100, 2),
+                make_generic_trial(&slow, 1, TrialStatus::Completed, true, 300, 100, 2),
+            ],
+            1,
+            None,
+            None,
+        )?;
+
+        let policy = SuiteBaselinePolicy {
+            max_miss: 0,
+            max_drop: 0.0,
+            expect_fix: Vec::new(),
+            max_latency_ratio: Some(1.5),
+            max_tokens_ratio: None,
+            max_tool_calls_ratio: None,
+            subset_only: false,
+        };
+        let summary = evaluate_suite_baseline(&baseline, &candidate, &policy);
+        assert!(!summary.passed);
+        assert_eq!(summary.budget_violations.len(), 1);
+        assert!(
+            summary
+                .budget_violations
+                .first()
+                .is_some_and(|v| v.contains("case-slow") && v.contains("mean_latency_ms"))
+        );
+        Ok(())
     }
 }

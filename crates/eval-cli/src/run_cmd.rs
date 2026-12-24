@@ -2,12 +2,13 @@
 //! black-box subject with isolated git checkouts, ephemeral `GitHubSim` instances,
 //! Gate 1/2/3 scoring, and regression-budget gating.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
 use eval_core::grade::{RegressionBudget, TrialStatus};
+use eval_core::keys::CaseId;
 use eval_core::suite::{
     CaseAssertion, CaseTrialResult, SuiteBaselinePolicy, SuiteCase, SuiteManifest, SuiteRunResult,
     aggregate_suite_results, evaluate_suite_baseline,
@@ -35,8 +36,9 @@ use crate::score_cmd::{
     DEFAULT_JUDGE_MODEL, JudgeProviderArg, build_judge_client_opts, build_system_one_client_opts,
 };
 
-const MAX_SUBJECT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FAILURE_DETAIL_CHARS: usize = 64;
 const MAX_REPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SUBJECT_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// CLI arguments for `ceval run`.
 #[derive(Debug, Args)]
@@ -82,9 +84,12 @@ pub(crate) struct RunArgs {
     /// Maximum candidate/baseline mean tool calls ratio allowed when `--baseline` is provided.
     #[arg(long)]
     pub max_tool_calls_ratio: Option<f64>,
-    /// Exit non-zero if any trial fails a check, misses a golden finding, or fails closed.
+    /// Deprecated backward-compatible flag (fail-closed exit on failures is now the default).
     #[arg(long)]
     pub strict: bool,
+    /// Exit 0 even when cases fail or trials do not complete (useful when collecting an exploratory baseline).
+    #[arg(long)]
+    pub allow_failures: bool,
     /// Optional Gate 2 System One endpoint URL (`/v1/systemone`).
     #[arg(long)]
     pub system_one_url: Option<String>,
@@ -132,11 +137,17 @@ struct SharedRunContext {
 /// Returns an error if manifest loading, subject orchestration, regression gating, or strict checks fail.
 pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     validate_run_args(args)?;
+    let has_tag_filter = args.tags.iter().any(|t| !t.trim().is_empty());
     let manifest = filter_manifest_by_tags(load_suite_manifest(&args.suite)?, &args.tags)?;
+    let played_case_ids: BTreeSet<&CaseId> = manifest.cases.iter().map(|c| &c.id).collect();
     let baseline_suite = load_baseline_suite(args.baseline.as_deref())?;
-    let baseline_passed = baseline_suite
-        .as_ref()
-        .map(SuiteRunResult::passing_case_ids);
+    let baseline_passed = baseline_suite.as_ref().map(|base| {
+        let mut ids = base.passing_case_ids();
+        if has_tag_filter {
+            ids.retain(|id| played_case_ids.contains(id));
+        }
+        ids
+    });
     let ctx = Arc::new(build_run_context(args)?);
 
     let trial_results = run_all_trials(&manifest.cases, args.trials, args.concurrency, ctx).await?;
@@ -174,6 +185,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
             max_latency_ratio: args.max_latency_ratio,
             max_tokens_ratio: args.max_tokens_ratio,
             max_tool_calls_ratio: args.max_tool_calls_ratio,
+            subset_only: has_tag_filter,
         };
         let summary = evaluate_suite_baseline(base, &result, &policy);
         if !summary.passed {
@@ -194,7 +206,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
         print_suite_summary(&result);
     }
 
-    enforce_run_gates(&result, args.strict)
+    enforce_run_gates(&result, args.allow_failures)
 }
 
 fn validate_run_args(args: &RunArgs) -> Result<(), String> {
@@ -352,7 +364,7 @@ async fn run_all_trials(
     Ok(trial_results)
 }
 
-fn enforce_run_gates(result: &SuiteRunResult, strict: bool) -> Result<(), String> {
+fn enforce_run_gates(result: &SuiteRunResult, allow_failures: bool) -> Result<(), String> {
     if let Some(br) = &result.baseline_regression
         && !br.passed
     {
@@ -383,17 +395,17 @@ fn enforce_run_gates(result: &SuiteRunResult, strict: bool) -> Result<(), String
     if !result.gate_passed {
         return Err("suite regression budget gate failed".to_owned());
     }
-    if strict {
+    if !allow_failures {
         if result.aggregate.non_completed_trials > 0 {
             return Err(format!(
-                "strict mode failed closed: {} trial(s) did not complete",
+                "suite run failed closed: {} trial(s) did not complete",
                 result.aggregate.non_completed_trials
             ));
         }
         let failed_trials = result.trials.iter().filter(|t| !t.passed).count();
         if failed_trials > 0 {
             return Err(format!(
-                "strict mode failed: {failed_trials} trial(s) did not pass"
+                "suite run failed: {failed_trials} trial(s) did not pass"
             ));
         }
     }
@@ -407,10 +419,12 @@ async fn execute_single_trial(
 ) -> Result<CaseTrialResult, String> {
     let trial_dir = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
     let output_file = trial_dir.path().join("triage-report.json");
-    let state_dir = case
-        .state_dir
-        .as_deref()
-        .map(|raw| resolve_local_path(&ctx.suite_dir, raw));
+    let state_dir = match prepare_trial_state_dir(case, &ctx.suite_dir, trial_dir.path()) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await;
+        }
+    };
 
     let source_repo = match resolve_trial_source_repo(case, ctx).await {
         Ok(repo) => repo,
@@ -525,6 +539,128 @@ async fn resolve_trial_source_repo(
     } else {
         Ok(Some(resolve_local_path(&ctx.suite_dir, raw)))
     }
+}
+
+fn prepare_trial_state_dir(
+    case: &SuiteCase,
+    suite_dir: &Path,
+    trial_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = case.state_dir.as_deref() else {
+        return Ok(None);
+    };
+    let resolved = resolve_local_path(suite_dir, raw);
+    if !resolved.is_dir() {
+        return Ok(Some(resolved));
+    }
+    let dest = trial_root.join("state");
+    copy_dir_isolated(&resolved, &dest)?;
+    Ok(Some(dest))
+}
+
+fn copy_dir_isolated(src: &Path, dest: &Path) -> Result<(), String> {
+    let canonical_root = std::fs::canonicalize(src)
+        .map_err(|e| format!("failed to canonicalize state_dir {}: {e}", src.display()))?;
+    std::fs::create_dir_all(dest).map_err(|e| {
+        format!(
+            "failed to create isolated state_dir {}: {e}",
+            dest.display()
+        )
+    })?;
+    let mut stack = vec![(canonical_root.clone(), dest.to_path_buf())];
+    let mut visited_dirs = BTreeSet::new();
+    visited_dirs.insert(canonical_root.clone());
+
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        let entries = std::fs::read_dir(&cur_src)
+            .map_err(|e| format!("failed to read state_dir {}: {e}", cur_src.display()))?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|e| format!("failed to read entry in {}: {e}", cur_src.display()))?;
+            let entry_path = entry.path();
+            let dst_path = cur_dst.join(entry.file_name());
+            copy_state_entry(
+                &canonical_root,
+                &entry_path,
+                &dst_path,
+                &mut visited_dirs,
+                &mut stack,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_state_entry(
+    canonical_root: &Path,
+    entry_path: &Path,
+    dst_path: &Path,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    stack: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(entry_path)
+        .map_err(|e| format!("failed to stat {}: {e}", entry_path.display()))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::canonicalize(entry_path).map_err(|e| {
+            format!(
+                "state_dir symlink {} cannot be resolved: {e}",
+                entry_path.display()
+            )
+        })?;
+        if !target.starts_with(canonical_root) {
+            return Err(format!(
+                "state_dir symlink {} escapes source directory {}",
+                entry_path.display(),
+                canonical_root.display()
+            ));
+        }
+        if target.is_dir() {
+            if !visited_dirs.insert(target.clone()) {
+                return Err(format!(
+                    "state_dir symlink {} creates a directory cycle",
+                    entry_path.display()
+                ));
+            }
+            std::fs::create_dir_all(dst_path)
+                .map_err(|e| format!("failed to create directory {}: {e}", dst_path.display()))?;
+            stack.push((target, dst_path.to_path_buf()));
+        } else if target.is_file() {
+            std::fs::copy(&target, dst_path).map_err(|e| {
+                format!(
+                    "failed to copy symlink target {} to {}: {e}",
+                    target.display(),
+                    dst_path.display()
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "state_dir symlink {} points to unsupported file type",
+                entry_path.display()
+            ));
+        }
+    } else if ft.is_dir() {
+        let canon_dir = std::fs::canonicalize(entry_path)
+            .map_err(|e| format!("failed to canonicalize {}: {e}", entry_path.display()))?;
+        visited_dirs.insert(canon_dir);
+        std::fs::create_dir_all(dst_path)
+            .map_err(|e| format!("failed to create directory {}: {e}", dst_path.display()))?;
+        stack.push((entry_path.to_path_buf(), dst_path.to_path_buf()));
+    } else if ft.is_file() {
+        std::fs::copy(entry_path, dst_path).map_err(|e| {
+            format!(
+                "failed to copy {} to {}: {e}",
+                entry_path.display(),
+                dst_path.display()
+            )
+        })?;
+    } else {
+        return Err(format!(
+            "state_dir entry {} has unsupported file type",
+            entry_path.display()
+        ));
+    }
+    Ok(())
 }
 
 async fn prepare_trial_repo(
@@ -1030,7 +1166,7 @@ fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &S
 }
 
 fn render_suite_case_table(result: &SuiteRunResult) -> String {
-    let case_rows: Vec<[String; 6]> = result
+    let case_rows: Vec<[String; 7]> = result
         .cases
         .iter()
         .map(|c| {
@@ -1042,6 +1178,11 @@ fn render_suite_case_table(result: &SuiteRunResult) -> String {
             } else {
                 crate::output::render_badge_fail("FAIL")
             };
+            let detail = if case_ok {
+                String::new()
+            } else {
+                first_case_failure_detail(result, &c.case_id)
+            };
             [
                 c.case_id.as_str().to_owned(),
                 status_badge,
@@ -1049,14 +1190,61 @@ fn render_suite_case_table(result: &SuiteRunResult) -> String {
                 format!("{}/{}/{}", c.tp, c.fp, c.fn_count),
                 format!("{:.1}%", c.f1 * 100.0),
                 format!("{:.0}ms", c.mean_latency_ms),
+                detail,
             ]
         })
         .collect();
     crate::output::render_table(
-        ["Case", "Status", "Pass", "TP/FP/FN", "F1", "Time"],
+        ["Case", "Status", "Pass", "TP/FP/FN", "F1", "Time", "Detail"],
         case_rows,
         &[2, 3, 4, 5],
     )
+}
+
+fn first_case_failure_detail(result: &SuiteRunResult, case_id: &CaseId) -> String {
+    for trial in result
+        .trials
+        .iter()
+        .filter(|t| &t.case_id == case_id && (!t.passed || !t.status.is_completed()))
+    {
+        if let Some(reason) = extract_trial_failure_reason(trial) {
+            return truncate_detail(&reason, MAX_FAILURE_DETAIL_CHARS);
+        }
+    }
+    String::new()
+}
+
+fn extract_trial_failure_reason(trial: &CaseTrialResult) -> Option<String> {
+    if let Some(err) = trial.error.as_deref() {
+        let collapsed = collapse_whitespace(err);
+        if !collapsed.is_empty() {
+            return Some(collapsed);
+        }
+    }
+    if let Some(check) = trial.checks.iter().find(|c| !c.passed) {
+        let detail = collapse_whitespace(&check.detail);
+        if detail.is_empty() {
+            return Some(check.name.clone());
+        }
+        return Some(format!("{}: {detail}", check.name));
+    }
+    if !trial.status.is_completed() {
+        return Some(format!("{:?}", trial.status));
+    }
+    None
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_detail(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = raw.chars().take(keep).collect();
+    format!("{prefix}...")
 }
 
 #[cfg(test)]

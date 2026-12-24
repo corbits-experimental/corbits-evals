@@ -1667,6 +1667,7 @@ EOF
             "fast",
             "--cmd",
             &format!("sh {}", base_script.to_str().ok_or("bad script")?),
+            "--allow-failures",
             "--out",
             base_out_str,
             "--json",
@@ -1717,6 +1718,7 @@ fn cli_bench_accepts_unified_suite_run_result_baseline() -> TestResult {
         suite_str,
         "--cmd",
         "if [ \"$CEVAL_CASE_ID\" = \"case-b\" ]; then exit 1; fi",
+        "--allow-failures",
         "--out",
         cand_str,
         "--json",
@@ -1898,5 +1900,154 @@ fn cli_report_suite_ab_embeds_png_artifacts_and_telemetry_deltas() -> TestResult
     assert!(html.contains("base-shot.png"));
     assert!(html.contains("cand-shot.png"));
     assert!(html.contains("data:image/png;base64,"));
+    Ok(())
+}
+
+#[test]
+fn cli_run_fails_closed_by_default_and_allows_failures_with_flag() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("fail-default-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "fail-default",
+            "cases": [{
+                "id": "must-pass",
+                "assertions": [{ "kind": "exit_code", "expected": 0 }]
+            }]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+
+    // Default (no --strict, no --baseline): failing case exits non-zero (1).
+    let default_fail = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", "exit 1", "--json"])
+        .output()?;
+    assert_eq!(default_fail.status.code(), Some(1));
+
+    // Opt-in --allow-failures exits 0 for exploratory or baseline collection.
+    let allowed = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--cmd",
+            "exit 1",
+            "--allow-failures",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        allowed.status.success(),
+        "expected exit 0 with --allow-failures, stderr: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&allowed.stdout)?;
+    assert_eq!(
+        parsed.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(0))
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_run_isolates_state_dir_per_trial() -> TestResult {
+    let dir = TempDir::new()?;
+    let state_dir = dir.path().join("fixture-state");
+    fs::create_dir_all(state_dir.join("nested"))?;
+    fs::write(state_dir.join("seed.txt"), "clean")?;
+    fs::write(state_dir.join("nested/item.txt"), "nested-ok")?;
+
+    let suite_path = dir.path().join("state-isolation-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "state-isolation",
+            "cases": [{
+                "id": "isolated-case",
+                "state_dir": state_dir.to_str().ok_or("bad state_dir")?,
+                "assertions": [
+                    { "kind": "exit_code", "expected": 0 },
+                    { "kind": "file_exists", "path": "dirty.txt" }
+                ]
+            }]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+
+    let script = dir.path().join("mutate_state.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+if [ -e "$CEVAL_STATE_DIR/dirty.txt" ]; then
+  echo "state leaked from earlier trial" >&2
+  exit 2
+fi
+test -f "$CEVAL_STATE_DIR/seed.txt"
+test -f "$CEVAL_STATE_DIR/nested/item.txt"
+printf 'trial-%s' "$CEVAL_TRIAL" > "$CEVAL_STATE_DIR/dirty.txt"
+"#,
+    )?;
+    let cmd = format!("sh {}", script.to_str().ok_or("bad script")?);
+
+    let out = run_json_cli(&[
+        "run",
+        suite_str,
+        "--trials",
+        "2",
+        "--concurrency",
+        "1",
+        "--cmd",
+        &cmd,
+        "--json",
+    ])?;
+    assert_eq!(out.pointer("/cases/0/passed_trials"), Some(&Value::from(2)));
+    assert!(!state_dir.join("dirty.txt").exists());
+    assert_eq!(fs::read_to_string(state_dir.join("seed.txt"))?, "clean");
+    Ok(())
+}
+
+#[test]
+fn cli_run_displays_failure_reason_in_terminal_output() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("missing-script-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "missing-script",
+            "cases": [
+                {
+                    "id": "exit-code-case",
+                    "assertions": [{ "kind": "exit_code", "expected": 0 }]
+                },
+                {
+                    "id": "stderr-error-case",
+                    "assertions": [{ "kind": "text_contains", "needle": "Ana", "target": "stdout" }]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite")?;
+
+    let out = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", "./nonexistent-script-xyz.sh"])
+        .output()?;
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Detail"),
+        "missing Detail column:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("127"),
+        "expected exit code 127 in failure detail:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("nonexistent-script-xyz.sh"),
+        "expected script error detail in output:\n{stdout}"
+    );
     Ok(())
 }

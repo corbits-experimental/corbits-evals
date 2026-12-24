@@ -49,17 +49,15 @@ Define cases in `suite.json` with `state_dir`, `input`, `tags`, and deterministi
 }
 ```
 
-Wrap your app in a short adapter script (`eval-app.sh`) that copies fixture state, boots on a free port, runs your agent, records telemetry and screenshots, and cleans up on exit:
+`ceval` gives each trial an isolated copy of `state_dir` in `$CEVAL_STATE_DIR` (cleaned up automatically after the trial). Wrap your app in a short adapter script (`eval-app.sh`) that boots on a free port, runs your agent, records telemetry and screenshots, and cleans up on exit:
 
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
-WORK="$(mktemp -d)"
-cp -R "$CEVAL_STATE_DIR/." "$WORK/"
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1]); s.close()')"
-./my-app --state "$WORK" --port "$PORT" &
+./my-app --state "$CEVAL_STATE_DIR" --port "$PORT" &
 APP_PID=$!
-trap 'kill "$APP_PID" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
 
 for _ in $(seq 1 30); do
   curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break
@@ -87,15 +85,15 @@ Write trial output, telemetry, and relative artifact paths as JSON to `$CEVAL_OU
 }
 ```
 
-Run fast checks during development, run browser checks before release, or compare two prompts side by side:
+Run fast checks during development, run browser checks before release, or compare two prompts side by side. Note that `--cmd` runs inside the trial working directory, so pass an absolute path (such as `"$PWD/eval-app.sh"`) for local scripts. By default `ceval run` exits non-zero when any case fails or does not complete; pass `--allow-failures` to exit `0` when collecting an exploratory baseline.
 
 ```sh
-ceval run suite.json --tag fast --cmd './eval-app.sh' --out fast.json
-ceval run suite.json --tag browser --cmd './eval-app.sh' --out browser.json
+ceval run suite.json --tag fast --cmd "$PWD/eval-app.sh" --out fast.json
+ceval run suite.json --tag browser --cmd "$PWD/eval-app.sh" --out browser.json
 
 # Prompt A/B tuning with offline HTML diff (includes token, tool, and screenshot diffs)
-PROMPT=prompts/a.md ceval run suite.json --cmd './eval-app.sh' --trials 3 --out prompt-a.json
-PROMPT=prompts/b.md ceval run suite.json --cmd './eval-app.sh' --trials 3 --out prompt-b.json
+PROMPT=prompts/a.md ceval run suite.json --cmd "$PWD/eval-app.sh" --trials 3 --out prompt-a.json
+PROMPT=prompts/b.md ceval run suite.json --cmd "$PWD/eval-app.sh" --trials 3 --out prompt-b.json
 ceval report --suite-base prompt-a.json --suite-cand prompt-b.json --out prompt-diff.html
 ```
 
@@ -121,11 +119,11 @@ ceval run review-suite.json \
 
 ### 3. Gate Regressions & Resource Budgets
 
-Pass a previous `SuiteRunResult` JSON to `--baseline` to fail closed on pass-rate regressions, verify expected fixes flipped to 100% pass, and enforce latency, token, and tool-call ratio budgets. Both `ceval run` and `ceval bench` accept the exact same baseline file:
+Pass a previous `SuiteRunResult` JSON to `--baseline` to fail closed on pass-rate regressions, verify expected fixes flipped to 100% pass, and enforce suite-wide and per-case latency, token, and tool-call ratio budgets. When combined with `--tag`, `ceval run` compares only the played tag subset against its matching baseline cases. Both `ceval run` and `ceval bench` accept the exact same baseline file:
 
 ```sh
 ceval run suite.json \
-  --cmd './eval-app.sh' \
+  --cmd "$PWD/eval-app.sh" \
   --trials 3 \
   --baseline baseline.json \
   --max-miss 0 \
