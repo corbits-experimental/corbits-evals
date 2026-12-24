@@ -2201,3 +2201,97 @@ fn cli_run_persists_relative_and_absolute_artifacts_for_report_and_warns_missing
     assert_eq!(html.matches("data:image/png;base64,").count(), 4);
     Ok(())
 }
+
+#[test]
+fn cli_run_baseline_gate_passes_flaky_match_and_strict_rejects() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("flaky-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "flaky-gate",
+            "cases": [{ "id": "flaky-case", "assertions": [{ "kind": "exit_code", "expected": 0 }] }]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+    let base_out = dir.path().join("base.json");
+    let base_str = base_out.to_str().ok_or("bad base path")?;
+    let two_of_three = "if [ \"$CEVAL_TRIAL\" = \"3\" ]; then exit 1; fi";
+    let one_of_three = "if [ \"$CEVAL_TRIAL\" != \"1\" ]; then exit 1; fi";
+
+    // Baseline passes 2/3 trials.
+    let base_json = run_json_cli(&[
+        "run",
+        suite_str,
+        "--trials",
+        "3",
+        "--cmd",
+        two_of_three,
+        "--allow-failures",
+        "--out",
+        base_str,
+        "--json",
+    ])?;
+    assert_eq!(
+        base_json.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(2))
+    );
+
+    // Candidate matching 2/3 exits 0 with Ship Gate PASS without --allow-failures.
+    let match_run = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--trials",
+            "3",
+            "--baseline",
+            base_str,
+            "--cmd",
+            two_of_three,
+        ])
+        .output()?;
+    assert!(
+        match_run.status.success(),
+        "expected exit 0 for 2/3 vs 2/3 match, stderr: {}",
+        String::from_utf8_lossy(&match_run.stderr)
+    );
+    let match_stdout = String::from_utf8_lossy(&match_run.stdout);
+    assert!(match_stdout.contains("Ship Gate") && match_stdout.contains("PASS"));
+    assert!(!match_stdout.contains("REGRESSION"));
+
+    // Same 2/3 candidate with --baseline --strict exits 1 with Ship Gate FAIL.
+    let strict_run = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--trials",
+            "3",
+            "--baseline",
+            base_str,
+            "--strict",
+            "--cmd",
+            two_of_three,
+        ])
+        .output()?;
+    assert_eq!(strict_run.status.code(), Some(1));
+    let strict_stdout = String::from_utf8_lossy(&strict_run.stdout);
+    assert!(strict_stdout.contains("Ship Gate") && strict_stdout.contains("FAIL"));
+
+    // Candidate dropping to 1/3 regresses against 2/3 baseline -> exits 1 with REGRESSION.
+    let regress_run = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--trials",
+            "3",
+            "--baseline",
+            base_str,
+            "--cmd",
+            one_of_three,
+        ])
+        .output()?;
+    assert_eq!(regress_run.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&regress_run.stdout).contains("REGRESSION"));
+    Ok(())
+}

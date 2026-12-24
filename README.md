@@ -119,7 +119,7 @@ ceval run review-suite.json \
 
 ### 3. Gate Regressions & Resource Budgets
 
-Pass a previous `SuiteRunResult` JSON to `--baseline` to fail closed on pass-rate regressions, verify expected fixes flipped to 100% pass, and enforce suite-wide and per-case latency, token, and tool-call ratio budgets. When combined with `--tag`, `ceval run` compares only the played tag subset against its matching baseline cases. Both `ceval run` and `ceval bench` accept the exact same baseline file:
+Pass a previous `SuiteRunResult` JSON to `--baseline` to fail closed on pass-rate regressions, verify expected fixes flipped to 100% pass, and enforce suite-wide and per-case latency, token, and tool-call ratio budgets. With `--baseline`, `ceval run` exits `0` when the baseline gate passes and all trials complete, even when flaky cases match their baseline pass rate; add `--strict` to require every trial to pass. When combined with `--tag`, `ceval run` compares only the played tag subset against its matching baseline cases. Both `ceval run` and `ceval bench` accept the exact same baseline file:
 
 ```sh
 ceval run suite.json \

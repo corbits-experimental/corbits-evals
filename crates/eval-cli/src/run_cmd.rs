@@ -84,7 +84,7 @@ pub(crate) struct RunArgs {
     /// Maximum candidate/baseline mean tool calls ratio allowed when `--baseline` is provided.
     #[arg(long)]
     pub max_tool_calls_ratio: Option<f64>,
-    /// Deprecated backward-compatible flag (fail-closed exit on failures is now the default).
+    /// Require every trial to pass (even when `--baseline` comparison passes).
     #[arg(long)]
     pub strict: bool,
     /// Exit 0 even when cases fail or trials do not complete (useful when collecting an exploratory baseline).
@@ -205,10 +205,10 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
         let rendered = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
         println!("{rendered}");
     } else {
-        print_suite_summary(&result, &artifact_warnings);
+        print_suite_summary(&result, &artifact_warnings, args.strict);
     }
 
-    enforce_run_gates(&result, args.allow_failures)
+    enforce_run_gates(&result, args.strict, args.allow_failures)
 }
 
 fn validate_run_args(args: &RunArgs) -> Result<(), String> {
@@ -369,38 +369,60 @@ async fn run_all_trials(
     Ok((trial_results, warnings))
 }
 
-fn enforce_run_gates(result: &SuiteRunResult, allow_failures: bool) -> Result<(), String> {
-    if let Some(br) = &result.baseline_regression
-        && !br.passed
-    {
-        let mut reasons = Vec::new();
-        if !br.regressed_cases.is_empty() {
-            reasons.push(format!("{} regressed case(s)", br.regressed_cases.len()));
-        }
-        if !br.expected_fixes_unmet.is_empty() {
-            reasons.push(br.expected_fixes_unmet.join("; "));
-        }
-        if !br.budget_violations.is_empty() {
-            reasons.push(br.budget_violations.join("; "));
-        }
-        if !br.non_completed_cases.is_empty() {
-            reasons.push(format!(
-                "{} non-completed case(s)",
-                br.non_completed_cases.len()
+fn enforce_run_gates(
+    result: &SuiteRunResult,
+    strict: bool,
+    allow_failures: bool,
+) -> Result<(), String> {
+    if let Some(br) = &result.baseline_regression {
+        if !br.passed {
+            let mut reasons = Vec::new();
+            if !br.regressed_cases.is_empty() {
+                reasons.push(format!("{} regressed case(s)", br.regressed_cases.len()));
+            }
+            if !br.expected_fixes_unmet.is_empty() {
+                reasons.push(br.expected_fixes_unmet.join("; "));
+            }
+            if !br.budget_violations.is_empty() {
+                reasons.push(br.budget_violations.join("; "));
+            }
+            if !br.non_completed_cases.is_empty() {
+                reasons.push(format!(
+                    "{} non-completed case(s)",
+                    br.non_completed_cases.len()
+                ));
+            }
+            if reasons.is_empty() {
+                return Err("suite baseline regression gate failed".to_owned());
+            }
+            return Err(format!(
+                "suite baseline regression gate failed: {}",
+                reasons.join("; ")
             ));
         }
-        if reasons.is_empty() {
-            return Err("suite baseline regression gate failed".to_owned());
+        if result.aggregate.non_completed_trials > 0 {
+            return Err(format!(
+                "suite run failed closed: {} trial(s) did not complete",
+                result.aggregate.non_completed_trials
+            ));
         }
-        return Err(format!(
-            "suite baseline regression gate failed: {}",
-            reasons.join("; ")
-        ));
+        if !result.gate_passed {
+            return Err("suite regression budget gate failed".to_owned());
+        }
+        if strict {
+            let failed_trials = result.trials.iter().filter(|t| !t.passed).count();
+            if failed_trials > 0 {
+                return Err(format!(
+                    "suite run failed (--strict): {failed_trials} trial(s) did not pass"
+                ));
+            }
+        }
+        return Ok(());
     }
     if !result.gate_passed {
         return Err("suite regression budget gate failed".to_owned());
     }
-    if !allow_failures {
+    if strict || !allow_failures {
         if result.aggregate.non_completed_trials > 0 {
             return Err(format!(
                 "suite run failed closed: {} trial(s) did not complete",
@@ -1172,7 +1194,7 @@ fn substitute_command_template(template: &str) -> String {
     rendered
 }
 
-fn print_suite_summary(result: &SuiteRunResult, warnings: &[String]) {
+fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: bool) {
     let agg = &result.aggregate;
     let passed_trials = result.trials.iter().filter(|t| t.passed).count();
     let failed_trials = result.trials.len().saturating_sub(passed_trials);
@@ -1188,9 +1210,13 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String]) {
             .baseline_regression
             .as_ref()
             .is_some_and(|r| !r.passed);
+    let require_all_trials_pass = strict || result.baseline_regression.is_none();
     let ship_gate = if has_regression {
         crate::output::render_badge_fail("REGRESSION")
-    } else if !result.gate_passed || agg.non_completed_trials > 0 || failed_trials > 0 {
+    } else if !result.gate_passed
+        || agg.non_completed_trials > 0
+        || (require_all_trials_pass && failed_trials > 0)
+    {
         crate::output::render_badge_fail("FAIL")
     } else {
         crate::output::render_badge_pass("PASS")
