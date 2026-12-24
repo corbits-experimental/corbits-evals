@@ -1298,6 +1298,7 @@ fn generic_assertion_collector_scores_and_rejects_path_traversal() -> TestResult
         input: None,
         tags: Vec::new(),
         trials: None,
+        after: None,
         assertions: vec![
             CaseAssertion::ExitCode { expected: 0 },
             CaseAssertion::FileExists {
@@ -1388,6 +1389,7 @@ fn is_generic_case_returns_false_for_triage_case_with_expected_verdict() -> Test
         input: None,
         tags: Vec::new(),
         trials: None,
+        after: None,
         assertions: Vec::new(),
     };
     assert!(!is_generic_case(&triage_case));

@@ -2,7 +2,7 @@
 //! black-box subject with isolated git checkouts, ephemeral `GitHubSim` instances,
 //! Gate 1/2/3 scoring, and regression-budget gating.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -146,8 +146,19 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     let is_subset_run = has_tag_filter || has_case_filter;
     let loaded_manifest = load_suite_manifest(&args.suite)?;
     validate_case_trials(&loaded_manifest.cases)?;
+    let effective_trials = validate_after_graph(&loaded_manifest.cases, args.trials)?;
+    let all_cases = loaded_manifest.cases.clone();
     let manifest = filter_manifest_by_cases(loaded_manifest, &args.cases)?;
     let manifest = filter_manifest_by_tags(manifest, &args.tags)?;
+    let mut manifest = expand_manifest_prerequisites(manifest, &all_cases);
+    for case in &mut manifest.cases {
+        if case.after.is_some()
+            && case.trials.is_none()
+            && let Some(&inherited) = effective_trials.get(&case.id)
+        {
+            case.trials = Some(inherited);
+        }
+    }
     let played_case_ids: BTreeSet<&CaseId> = manifest.cases.iter().map(|c| &c.id).collect();
     let baseline_suite = load_baseline_suite(args.baseline.as_deref())?;
     let baseline_passed = baseline_suite.as_ref().map(|base| {
@@ -260,6 +271,153 @@ fn validate_case_trials(cases: &[SuiteCase]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn validate_after_graph(
+    cases: &[SuiteCase],
+    default_trials: u32,
+) -> Result<BTreeMap<CaseId, u32>, String> {
+    let by_id: BTreeMap<&CaseId, &SuiteCase> = cases.iter().map(|c| (&c.id, c)).collect();
+    let mut verified: BTreeSet<&CaseId> = BTreeSet::new();
+
+    for case in cases {
+        if verified.contains(&case.id) {
+            continue;
+        }
+        let mut path: Vec<&CaseId> = Vec::new();
+        let mut cur = case;
+        loop {
+            path.push(&cur.id);
+            let Some(parent_id) = cur.after.as_ref() else {
+                break;
+            };
+            if parent_id == &cur.id {
+                return Err(format!(
+                    "case '{}' cannot depend on itself via 'after'",
+                    cur.id
+                ));
+            }
+            let Some(parent) = by_id.get(parent_id).copied() else {
+                return Err(format!(
+                    "case '{}' references unknown 'after' target '{}'",
+                    cur.id, parent_id
+                ));
+            };
+            if let Some(cycle_start) = path.iter().position(|id| *id == parent_id) {
+                let mut cycle: Vec<&str> = path
+                    .get(cycle_start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect();
+                cycle.push(parent_id.as_str());
+                return Err(format!(
+                    "cycle detected in 'after' chain: {}",
+                    cycle.join(" -> ")
+                ));
+            }
+            if verified.contains(parent_id) {
+                break;
+            }
+            cur = parent;
+        }
+        for id in path {
+            verified.insert(id);
+        }
+    }
+
+    resolve_chain_trials(cases, &by_id, default_trials)
+}
+
+fn resolve_chain_trials(
+    cases: &[SuiteCase],
+    by_id: &BTreeMap<&CaseId, &SuiteCase>,
+    default_trials: u32,
+) -> Result<BTreeMap<CaseId, u32>, String> {
+    let mut effective: BTreeMap<CaseId, u32> = BTreeMap::new();
+    for case in cases {
+        if effective.contains_key(&case.id) {
+            continue;
+        }
+        let mut chain: Vec<&SuiteCase> = Vec::new();
+        let mut cur = case;
+        while !effective.contains_key(&cur.id) {
+            chain.push(cur);
+            let Some(parent_id) = cur.after.as_ref() else {
+                break;
+            };
+            let Some(parent) = by_id.get(parent_id).copied() else {
+                break;
+            };
+            cur = parent;
+        }
+        for node in chain.into_iter().rev() {
+            if let Some(parent_id) = node.after.as_ref() {
+                let parent_trials = effective.get(parent_id).copied().unwrap_or(default_trials);
+                if let Some(explicit) = node.trials
+                    && explicit != parent_trials
+                {
+                    return Err(format!(
+                        "case '{}' has trials={explicit}, which differs from prerequisite '{}' trials={parent_trials}",
+                        node.id, parent_id
+                    ));
+                }
+                effective.insert(node.id.clone(), parent_trials);
+            } else {
+                effective.insert(node.id.clone(), node.trials.unwrap_or(default_trials));
+            }
+        }
+    }
+    Ok(effective)
+}
+
+fn expand_manifest_prerequisites(
+    mut manifest: SuiteManifest,
+    all_cases: &[SuiteCase],
+) -> SuiteManifest {
+    let by_id: BTreeMap<&CaseId, &SuiteCase> = all_cases.iter().map(|c| (&c.id, c)).collect();
+    let seeds: Vec<CaseId> = manifest.cases.iter().map(|c| c.id.clone()).collect();
+    let mut selected: BTreeSet<CaseId> = seeds.iter().cloned().collect();
+
+    for seed in &seeds {
+        let mut cur = by_id.get(seed).copied();
+        while let Some(case) = cur {
+            let Some(parent_id) = case.after.as_ref() else {
+                break;
+            };
+            if !selected.insert(parent_id.clone()) {
+                break;
+            }
+            cur = by_id.get(parent_id).copied();
+        }
+    }
+
+    let retained: Vec<SuiteCase> = all_cases
+        .iter()
+        .filter(|case| selected.contains(&case.id))
+        .cloned()
+        .collect();
+    manifest.cases = topo_sort_cases(retained);
+    manifest
+}
+
+fn topo_sort_cases(mut remaining: Vec<SuiteCase>) -> Vec<SuiteCase> {
+    let mut placed: BTreeSet<CaseId> = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let mut next = Vec::new();
+        for case in remaining {
+            let ready = case.after.as_ref().is_none_or(|p| placed.contains(p));
+            if ready {
+                placed.insert(case.id.clone());
+                ordered.push(case);
+            } else {
+                next.push(case);
+            }
+        }
+        remaining = next;
+    }
+    ordered
 }
 
 fn filter_manifest_by_cases(
@@ -379,6 +537,55 @@ fn build_run_context(args: &RunArgs) -> Result<SharedRunContext, String> {
     })
 }
 
+#[derive(Debug, Clone)]
+struct CaseChain {
+    cases: Vec<SuiteCase>,
+    children_counts: BTreeMap<CaseId, usize>,
+    trials: u32,
+}
+
+fn group_cases_into_chains(cases: &[SuiteCase], default_trials: u32) -> Vec<CaseChain> {
+    let mut children_by_parent: BTreeMap<&CaseId, Vec<usize>> = BTreeMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (idx, case) in cases.iter().enumerate() {
+        if let Some(parent_id) = case.after.as_ref() {
+            children_by_parent.entry(parent_id).or_default().push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+
+    let mut chains = Vec::with_capacity(roots.len());
+    for root_idx in roots {
+        let mut ordered = Vec::new();
+        let mut children_counts = BTreeMap::new();
+        let mut queue = VecDeque::from([root_idx]);
+        while let Some(idx) = queue.pop_front() {
+            let Some(case) = cases.get(idx) else {
+                continue;
+            };
+            let kids = children_by_parent.get(&case.id);
+            children_counts.insert(case.id.clone(), kids.map_or(0, Vec::len));
+            if let Some(kid_indices) = kids {
+                for &kid_idx in kid_indices {
+                    queue.push_back(kid_idx);
+                }
+            }
+            ordered.push(case.clone());
+        }
+        let trials = ordered
+            .first()
+            .and_then(|c| c.trials)
+            .unwrap_or(default_trials);
+        chains.push(CaseChain {
+            cases: ordered,
+            children_counts,
+            trials,
+        });
+    }
+    chains
+}
+
 async fn run_all_trials(
     cases: &[SuiteCase],
     default_trials: u32,
@@ -386,36 +593,36 @@ async fn run_all_trials(
     ctx: Arc<SharedRunContext>,
 ) -> Result<(Vec<CaseTrialResult>, Vec<String>), String> {
     let sem = Arc::new(Semaphore::new(concurrency));
-    let total_trials: usize = cases
+    let chains = group_cases_into_chains(cases, default_trials);
+    let total_units: usize = chains
         .iter()
-        .map(|case| usize::try_from(case.trials.unwrap_or(default_trials)).unwrap_or(1))
+        .map(|chain| usize::try_from(chain.trials).unwrap_or(1))
         .sum();
-    let mut handles = Vec::with_capacity(total_trials);
+    let mut handles = Vec::with_capacity(total_units);
 
-    for case in cases {
-        let case_trials = case.trials.unwrap_or(default_trials);
-        for trial in 1..=case_trials {
+    for chain in chains {
+        for trial in 1..=chain.trials {
             let permit = Arc::clone(&sem)
                 .acquire_owned()
                 .await
                 .map_err(|e| format!("concurrency semaphore closed: {e}"))?;
-            let case_clone = case.clone();
+            let chain_clone = chain.clone();
             let ctx_clone = Arc::clone(&ctx);
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                execute_single_trial(&case_clone, trial, &ctx_clone).await
+                execute_chain_trial(&chain_clone, trial, &ctx_clone).await
             }));
         }
     }
 
-    let mut trial_results = Vec::with_capacity(handles.len());
+    let mut trial_results = Vec::new();
     let mut warnings = Vec::new();
     for handle in handles {
-        let (res, trial_warnings) = handle
+        let (chain_results, chain_warnings) = handle
             .await
             .map_err(|e| format!("trial task panicked or cancelled: {e}"))??;
-        trial_results.push(res);
-        warnings.extend(trial_warnings);
+        trial_results.extend(chain_results);
+        warnings.extend(chain_warnings);
     }
     Ok((trial_results, warnings))
 }
@@ -490,22 +697,164 @@ fn enforce_run_gates(
     Ok(())
 }
 
-async fn execute_single_trial(
+async fn execute_chain_trial(
+    chain: &CaseChain,
+    trial: u32,
+    ctx: &SharedRunContext,
+) -> Result<(Vec<CaseTrialResult>, Vec<String>), String> {
+    let trial_root = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
+    let is_chain = chain.cases.len() > 1;
+    let mut passed_by_case: BTreeMap<CaseId, bool> = BTreeMap::new();
+    let mut state_by_case: BTreeMap<CaseId, PathBuf> = BTreeMap::new();
+    let mut results = Vec::with_capacity(chain.cases.len());
+    let mut warnings = Vec::new();
+
+    for (step_idx, case) in chain.cases.iter().enumerate() {
+        let state_dir = if let Some(parent_id) = case.after.as_ref() {
+            if !passed_by_case.get(parent_id).copied().unwrap_or(false) {
+                passed_by_case.insert(case.id.clone(), false);
+                results.push(build_not_run_trial(case, trial, parent_id));
+                continue;
+            }
+            match prepare_child_state_dir(
+                parent_id,
+                step_idx,
+                &state_by_case,
+                &chain.children_counts,
+                trial_root.path(),
+            ) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    passed_by_case.insert(case.id.clone(), false);
+                    results.push(
+                        score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                    );
+                    continue;
+                }
+            }
+        } else {
+            match prepare_root_state_dir(case, is_chain, &ctx.suite_dir, trial_root.path()) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    passed_by_case.insert(case.id.clone(), false);
+                    results.push(
+                        score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                    );
+                    continue;
+                }
+            }
+        };
+
+        let step_dir = trial_root.path().join(format!("step-{step_idx}"));
+        if let Err(err) = std::fs::create_dir_all(&step_dir) {
+            passed_by_case.insert(case.id.clone(), false);
+            results.push(
+                score_failed_trial(
+                    case,
+                    trial,
+                    TrialStatus::InfraError,
+                    0,
+                    format!("failed to create step dir: {err}"),
+                )
+                .await?,
+            );
+            continue;
+        }
+
+        let (trial_result, step_warnings) =
+            execute_case_step(case, trial, ctx, &step_dir, state_dir.as_deref()).await?;
+        let step_passed = trial_result.passed && trial_result.status.is_completed();
+        passed_by_case.insert(case.id.clone(), step_passed);
+        if step_passed
+            && let Some(dir) = state_dir
+            && dir.is_dir()
+        {
+            state_by_case.insert(case.id.clone(), dir);
+        }
+        results.push(trial_result);
+        warnings.extend(step_warnings);
+    }
+
+    Ok((results, warnings))
+}
+
+fn prepare_root_state_dir(
+    case: &SuiteCase,
+    is_chain: bool,
+    suite_dir: &Path,
+    trial_root: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if case.state_dir.is_some() {
+        return prepare_trial_state_dir(case, suite_dir, trial_root);
+    }
+    if is_chain {
+        let dest = trial_root.join("state");
+        std::fs::create_dir_all(&dest)
+            .map_err(|e| format!("failed to create chain state dir {}: {e}", dest.display()))?;
+        return Ok(Some(dest));
+    }
+    Ok(None)
+}
+
+fn prepare_child_state_dir(
+    parent_id: &CaseId,
+    step_idx: usize,
+    state_by_case: &BTreeMap<CaseId, PathBuf>,
+    children_counts: &BTreeMap<CaseId, usize>,
+    trial_root: &Path,
+) -> Result<PathBuf, String> {
+    let Some(parent_state) = state_by_case.get(parent_id) else {
+        let fallback = trial_root.join(format!("state-{step_idx}"));
+        std::fs::create_dir_all(&fallback).map_err(|e| {
+            format!(
+                "failed to create child state dir {}: {e}",
+                fallback.display()
+            )
+        })?;
+        return Ok(fallback);
+    };
+    let sibling_count = children_counts.get(parent_id).copied().unwrap_or(1);
+    if sibling_count > 1 {
+        let cloned = trial_root.join(format!("state-{step_idx}"));
+        copy_dir_isolated(parent_state, &cloned)?;
+        Ok(cloned)
+    } else {
+        Ok(parent_state.clone())
+    }
+}
+
+fn build_not_run_trial(case: &SuiteCase, trial: u32, parent_id: &CaseId) -> CaseTrialResult {
+    CaseTrialResult {
+        case_id: case.id.clone(),
+        cluster_id: case.effective_cluster_id().to_owned(),
+        trial,
+        status: TrialStatus::NotRun,
+        passed: false,
+        clean_pr: case.clean_pr,
+        verdict: None,
+        expected_verdict: case.expected_verdict,
+        checks: Vec::new(),
+        finding_score: None,
+        candidate_count: 0,
+        golden_count: case.golden_findings.len(),
+        latency_ms: 0,
+        error: Some(format!("not run: prerequisite '{parent_id}' did not pass")),
+        prompt_tokens: 0,
+        total_tokens: 0,
+        tool_calls: 0,
+        refused_tool_calls: Vec::new(),
+        artifacts: Vec::new(),
+    }
+}
+
+async fn execute_case_step(
     case: &SuiteCase,
     trial: u32,
     ctx: &SharedRunContext,
+    step_dir: &Path,
+    state_dir: Option<&Path>,
 ) -> Result<(CaseTrialResult, Vec<String>), String> {
-    let trial_dir = TempDir::new().map_err(|e| format!("failed to create trial temp dir: {e}"))?;
-    let output_file = trial_dir.path().join("triage-report.json");
-    let state_dir = match prepare_trial_state_dir(case, &ctx.suite_dir, trial_dir.path()) {
-        Ok(dir) => dir,
-        Err(err) => {
-            return Ok((
-                score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
-                Vec::new(),
-            ));
-        }
-    };
+    let output_file = step_dir.join("triage-report.json");
 
     let source_repo = match resolve_trial_source_repo(case, ctx).await {
         Ok(repo) => repo,
@@ -517,16 +866,15 @@ async fn execute_single_trial(
         }
     };
 
-    let work_repo_dir =
-        match prepare_trial_repo(source_repo.as_deref(), case, trial_dir.path()).await {
-            Ok(dir) => dir,
-            Err(err) => {
-                return Ok((
-                    score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
-                    Vec::new(),
-                ));
-            }
-        };
+    let work_repo_dir = match prepare_trial_repo(source_repo.as_deref(), case, step_dir).await {
+        Ok(dir) => dir,
+        Err(err) => {
+            return Ok((
+                score_failed_trial(case, trial, TrialStatus::InfraError, 0, err).await?,
+                Vec::new(),
+            ));
+        }
+    };
 
     let mut sim_opt = match start_trial_sim(source_repo.as_deref(), case, &ctx.suite_dir).await {
         Ok(sim) => sim,
@@ -551,7 +899,7 @@ async fn execute_single_trial(
         trial,
         ctx,
         work_repo_dir.clone(),
-        state_dir.as_deref(),
+        state_dir,
         &github_url,
         &output_file,
     );
@@ -566,7 +914,7 @@ async fn execute_single_trial(
 
     let work_dir = work_repo_dir
         .as_deref()
-        .or_else(|| state_dir.as_deref().filter(|p| p.is_dir()));
+        .or_else(|| state_dir.filter(|p| p.is_dir()));
 
     let mut trial_result = if is_generic_case(case) {
         score_generic_subject_outcome(case, trial, work_dir, &subject_out, &output_file)
@@ -597,7 +945,7 @@ async fn execute_single_trial(
         .await?
     };
 
-    // Persist artifacts while `trial_dir` is still alive on disk.
+    // Persist artifacts while `trial_root` is still alive on disk.
     let warnings = persist_trial_artifacts(&mut trial_result, work_dir, ctx.out_path.as_deref());
     Ok((trial_result, warnings))
 }
@@ -1274,10 +1622,17 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
     };
 
     let pass_detail = if agg.non_completed_trials > 0 {
-        format!(
-            "({passed_trials}/{} trials, {} incomplete)",
-            agg.completed_trials, agg.non_completed_trials
-        )
+        if agg.not_run_trials > 0 {
+            format!(
+                "({passed_trials}/{} trials, {} incomplete, {} not run)",
+                agg.completed_trials, agg.non_completed_trials, agg.not_run_trials
+            )
+        } else {
+            format!(
+                "({passed_trials}/{} trials, {} incomplete)",
+                agg.completed_trials, agg.non_completed_trials
+            )
+        }
     } else {
         format!("({passed_trials}/{} trials)", agg.completed_trials)
     };
@@ -1412,8 +1767,13 @@ fn render_suite_case_table(result: &SuiteRunResult) -> String {
             let case_ok = c.gate1_all_passed
                 && c.completed_trials > 0
                 && c.passed_trials == c.completed_trials;
+            let all_not_run = c.completed_trials == 0
+                && c.not_run_trials > 0
+                && usize::try_from(c.not_run_trials).ok() == Some(c.non_completed_trials);
             let status_badge = if case_ok {
                 crate::output::render_badge_pass("PASS")
+            } else if all_not_run {
+                crate::output::render_badge_warn("NOT RUN")
             } else {
                 crate::output::render_badge_fail("FAIL")
             };
@@ -1536,6 +1896,7 @@ mod tests {
             input: None,
             tags: Vec::new(),
             trials: None,
+            after: None,
             assertions: Vec::new(),
         };
         let ctx = SharedRunContext {

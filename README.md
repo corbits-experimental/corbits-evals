@@ -50,7 +50,20 @@ Define cases in `suite.json` with `state_dir`, `input`, `tags`, and deterministi
 }
 ```
 
-`ceval` gives each trial an isolated copy of `state_dir` in `$CEVAL_STATE_DIR` (cleaned up automatically after the trial). Wrap your app in a short adapter script (`eval-app.sh`) that boots on a free port, runs your agent, records telemetry and screenshots, and cleans up on exit:
+`ceval` gives each trial an isolated copy of `state_dir` in `$CEVAL_STATE_DIR` (cleaned up automatically after the trial). Chain multi-step cases with `"after"` so a case continues from its prerequisite's mutated `$CEVAL_STATE_DIR` (or is recorded as `not_run` if the prerequisite fails):
+
+```json
+{
+  "id": "confirm-order",
+  "after": "apply-coupon",
+  "input": "Submit the discounted order and verify the confirmation.",
+  "assertions": [
+    { "kind": "file_exists", "path": "order-confirmed.json" }
+  ]
+}
+```
+
+Wrap your app in a short adapter script (`eval-app.sh`) that boots on a free port, runs your agent, records telemetry and screenshots, and cleans up on exit:
 
 ```sh
 #!/usr/bin/env bash

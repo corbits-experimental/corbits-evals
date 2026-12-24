@@ -2574,3 +2574,141 @@ fn cli_run_case_filter_runs_named_subset_against_full_baseline() -> TestResult {
     );
     Ok(())
 }
+
+fn assert_chain_cycle_rejected(dir: &Path) -> TestResult {
+    let cycle_suite = dir.join("cycle-suite.json");
+    let cycle_marker = dir.join("cycle-ran.txt");
+    let cycle_marker_str = cycle_marker.to_str().ok_or("bad cycle marker path")?;
+    fs::write(
+        &cycle_suite,
+        serde_json::json!({
+            "name": "cycle-suite",
+            "cases": [
+                { "id": "a", "after": "b", "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                { "id": "b", "after": "a", "assertions": [{ "kind": "exit_code", "expected": 0 }] }
+            ]
+        })
+        .to_string(),
+    )?;
+    let cycle_str = cycle_suite.to_str().ok_or("bad cycle suite path")?;
+    let cycle_cmd = format!("printf 'ran' > '{cycle_marker_str}'");
+    let cycle_out = scrubbed_cmd()
+        .args(["run", cycle_str, "--cmd", &cycle_cmd])
+        .output()?;
+    assert_eq!(cycle_out.status.code(), Some(1));
+    assert!(!cycle_marker.exists(), "cycle must fail before running cmd");
+    let cycle_stderr = String::from_utf8_lossy(&cycle_out.stderr);
+    assert!(cycle_stderr.to_ascii_lowercase().contains("cycle"));
+    Ok(())
+}
+
+#[test]
+fn cli_run_chains_pass_mutated_state_and_mark_downstream_not_run() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("chain-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "chain-suite",
+            "cases": [
+                { "id": "step1", "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                {
+                    "id": "step2",
+                    "after": "step1",
+                    "assertions": [
+                        { "kind": "exit_code", "expected": 0 },
+                        { "kind": "file_exists", "path": "session.txt" }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+    let step2_marker = dir.path().join("step2-ran.txt");
+    let marker_str = step2_marker.to_str().ok_or("bad marker path")?;
+
+    // 1. Linear chain step1 -> step2 passes mutated state_dir from step1 to step2.
+    let pass_cmd = format!(
+        "if [ \"$CEVAL_CASE_ID\" = \"step1\" ]; then printf 'tok-1' > \"$CEVAL_STATE_DIR/session.txt\"; else test -f \"$CEVAL_STATE_DIR/session.txt\" && printf 'ran' > '{marker_str}'; fi"
+    );
+    let pass_json = run_json_cli(&["run", suite_str, "--cmd", &pass_cmd, "--json"])?;
+    assert_eq!(
+        pass_json.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        pass_json.pointer("/cases/1/passed_trials"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        pass_json.pointer("/aggregate/not_run_trials"),
+        Some(&Value::from(0))
+    );
+    assert!(step2_marker.exists());
+
+    // 2. Selecting --case step2 automatically expands and runs step1 first.
+    fs::remove_file(&step2_marker)?;
+    let filter_json = run_json_cli(&[
+        "run", suite_str, "--case", "step2", "--cmd", &pass_cmd, "--json",
+    ])?;
+    assert_eq!(
+        filter_json.pointer("/cases/0/case_id"),
+        Some(&Value::from("step1"))
+    );
+    assert_eq!(
+        filter_json.pointer("/cases/1/case_id"),
+        Some(&Value::from("step2"))
+    );
+    assert_eq!(
+        filter_json.pointer("/cases/1/passed_trials"),
+        Some(&Value::from(1))
+    );
+    assert!(step2_marker.exists());
+
+    // 3. When step1 fails, step2 is NOT executed and is recorded as status "not_run".
+    fs::remove_file(&step2_marker)?;
+    let fail_cmd = format!(
+        "if [ \"$CEVAL_CASE_ID\" = \"step1\" ]; then exit 1; else printf 'ran' > '{marker_str}'; fi"
+    );
+    let fail_json = run_json_cli(&[
+        "run",
+        suite_str,
+        "--cmd",
+        &fail_cmd,
+        "--allow-failures",
+        "--json",
+    ])?;
+    assert!(
+        !step2_marker.exists(),
+        "step2 must not run when step1 fails"
+    );
+    assert_eq!(
+        fail_json.pointer("/cases/1/not_run_trials"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        fail_json.pointer("/aggregate/not_run_trials"),
+        Some(&Value::from(1))
+    );
+    let step2_trial = fail_json
+        .get("trials")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|t| t.get("case_id") == Some(&Value::from("step2")))
+        })
+        .ok_or("missing step2 trial")?;
+    assert_eq!(step2_trial.get("status"), Some(&Value::from("not_run")));
+    assert_eq!(step2_trial.get("passed"), Some(&Value::Bool(false)));
+    assert_eq!(step2_trial.get("latency_ms"), Some(&Value::from(0)));
+
+    let table_out = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", &fail_cmd, "--allow-failures"])
+        .output()?;
+    assert!(table_out.status.success());
+    assert!(String::from_utf8_lossy(&table_out.stdout).contains("NOT RUN"));
+
+    // 4. Cycle detection fails cleanly before executing any command.
+    assert_chain_cycle_rejected(dir.path())
+}

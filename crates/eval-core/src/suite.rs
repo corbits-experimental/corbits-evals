@@ -187,6 +187,8 @@ pub struct SuiteCase {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trials: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<CaseId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<CaseAssertion>,
 }
@@ -253,6 +255,8 @@ pub struct SuiteCaseSummary {
     pub completed_trials: u32,
     pub passed_trials: u32,
     pub non_completed_trials: usize,
+    #[serde(default)]
+    pub not_run_trials: u32,
     pub tp: usize,
     pub fp: usize,
     pub fn_count: usize,
@@ -284,6 +288,8 @@ pub struct SuiteAggregate {
     pub trials_per_case: u32,
     pub completed_trials: usize,
     pub non_completed_trials: usize,
+    #[serde(default)]
+    pub not_run_trials: u32,
     pub tp: usize,
     pub fp: usize,
     pub fn_count: usize,
@@ -1177,6 +1183,7 @@ pub fn capture_step_as_case(
         input: Some(input_text),
         tags: vec!["captured".to_owned()],
         trials: None,
+        after: None,
         assertions: Vec::new(),
     })
 }
@@ -1284,6 +1291,7 @@ impl TrialMetricsAccumulator {
 struct SuiteAccumulator {
     completed_trials: usize,
     non_completed_trials: usize,
+    not_run_trials: u32,
     true_pos: usize,
     false_pos: usize,
     false_neg: usize,
@@ -1387,6 +1395,7 @@ pub fn aggregate_suite_results(
             trials_per_case: k,
             completed_trials: acc.completed_trials,
             non_completed_trials: acc.non_completed_trials,
+            not_run_trials: acc.not_run_trials,
             tp: acc.true_pos,
             fp: acc.false_pos,
             fn_count: acc.false_neg,
@@ -1423,6 +1432,7 @@ fn summarize_single_case(
     let mut comp = 0u32;
     let mut pass = 0u32;
     let mut non_comp = 0usize;
+    let mut not_run = 0u32;
     let mut hits = 0usize;
     let mut false_alarms = 0usize;
     let mut misses = 0usize;
@@ -1459,6 +1469,10 @@ fn summarize_single_case(
         } else {
             non_comp = non_comp.saturating_add(1);
             acc.non_completed_trials = acc.non_completed_trials.saturating_add(1);
+            if tr.status == TrialStatus::NotRun {
+                not_run = not_run.saturating_add(1);
+                acc.not_run_trials = acc.not_run_trials.saturating_add(1);
+            }
             gate1_all = false;
         }
     }
@@ -1500,6 +1514,7 @@ fn summarize_single_case(
         completed_trials: comp,
         passed_trials: pass,
         non_completed_trials: non_comp,
+        not_run_trials: not_run,
         tp: hits,
         fp: false_alarms,
         fn_count: misses,

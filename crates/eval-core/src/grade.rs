@@ -48,6 +48,7 @@ pub enum TrialStatus {
     RateLimited,
     Timeout,
     InfraError,
+    NotRun,
 }
 
 /// Regression budget enforced by [`EvalMode`] during CI and local prompt iteration.
