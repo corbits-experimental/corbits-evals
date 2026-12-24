@@ -186,7 +186,7 @@ ceval sweep --store .ceval --run prod-fail-1 --step 8 --model gpt-5.2 --model ge
 | `label` | Evaluates stateless labeling and baseline regression rules over a run log. |
 | `blend` | Ranks runs or metric inputs via weighted average, Pareto frontier, min-gate, or slice rollup. |
 | `export` | Compiles, encodes, and decodes self-verifying `ceval1_` portable proof tokens. |
-| `import-harbor` | Imports a Harbor task directory (`task.toml`, `instruction.md`, `tests/test.sh`) and optionally runs its verifier. |
+| `import-harbor` | Imports a single-step Harbor task directory (`task.toml`, `instruction.md`, `tests/test.sh`). `--run` runs only its verifier, on this machine and not in the task's container. |
 | `mirror` | Plans a dry-run-by-default GitHub sandbox mirror with issue remapping and mention neutralization. |
 | `mcp` | Starts the read-only JSON-RPC 2.0 stdio MCP server confined to a store root. |
 

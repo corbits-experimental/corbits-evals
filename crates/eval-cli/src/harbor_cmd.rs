@@ -1,4 +1,4 @@
-//! `ceval import-harbor`: imports a Harbor `schema_version = "1.4"` task directory
+//! `ceval import-harbor`: imports a Harbor 1.x single-step task directory
 //! into a Corbits Eval `CaseSpec` and optionally runs its verifier locally.
 
 use std::path::PathBuf;

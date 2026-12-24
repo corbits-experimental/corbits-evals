@@ -71,7 +71,7 @@ const DEFAULT_SANDBOX_PATH: &str = "/usr/bin:/bin";
 ///
 /// # Errors
 /// Returns [`HarborDriverError`] if required files are missing, paths or symlinks escape
-/// `task_dir`, or `task.toml` fails Harbor `1.4` validation.
+/// `task_dir`, or `task.toml` fails Harbor validation.
 pub fn import_harbor_dir(task_dir: &Path) -> Result<ImportedHarborTask, HarborDriverError> {
     if !task_dir.is_dir() {
         return Err(HarborDriverError::MissingTaskDir(

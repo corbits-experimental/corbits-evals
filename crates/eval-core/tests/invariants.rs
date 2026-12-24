@@ -16,7 +16,7 @@ use eval_core::grade::{
     check_verdict, clustered_standard_error, evaluate_regression_budget, pass_at_k, pass_pow_k,
     score_findings_indexed,
 };
-use eval_core::harbor::parse_harbor_toml;
+use eval_core::harbor::{HarborError, parse_harbor_toml};
 use eval_core::keys::{
     CaseId, ContentHash, PluginId, RunId, SetupHash, StepSeq, sha256_bytes, sha256_parts,
 };
@@ -691,7 +691,6 @@ schema_version = "1.4"
 id = "harbor/fix-auth-race"
 name = "Fix Auth Token Race"
 description = "Eliminate token refresh race under concurrent requests."
-instruction_path = "instruction.md"
 cutoff = "2026-03-01T00:00:00Z"
 
 [metadata]
@@ -714,7 +713,6 @@ max_steps = 40
 
 [verifier]
 timeout_sec = 120
-test_command = "tests/test.sh"
 "#;
 
     let parsed = parse_harbor_toml(raw)?;
@@ -727,6 +725,58 @@ test_command = "tests/test.sh"
     assert!(!spec.allow_internet);
     assert_eq!(spec.tags, vec!["rust".to_owned(), "auth".to_owned()]);
     assert!(parse_harbor_toml("schema_version = \"2.0\"\n").is_err());
+    Ok(())
+}
+
+#[test]
+fn harbor_older_format_without_task_table_converts() -> TestResult {
+    let raw = r#"
+version = "1.0"
+
+[metadata]
+tags = "finance"
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 90.5
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory = "2G"
+storage = "512M"
+"#;
+    let spec = parse_harbor_toml(raw)?.into_case_spec(Some(CaseId::new("hello")?))?;
+    assert_eq!(spec.instruction_ref, "instruction.md");
+    assert_eq!(spec.verifier_ref, "tests/test.sh");
+    assert_eq!(spec.verifier_timeout_sec, 900);
+    assert_eq!(spec.agent_timeout_sec, 91);
+    assert_eq!(spec.resource_limits.memory_mb, Some(2048));
+    assert_eq!(spec.resource_limits.storage_mb, Some(512));
+    assert_eq!(spec.tags, vec!["finance".to_owned()]);
+    assert!(spec.allow_internet);
+
+    let network = |environment: &str, agent: &str| -> Result<bool, Box<dyn std::error::Error>> {
+        let raw = format!("[environment]\n{environment}\n[agent]\n{agent}\n");
+        Ok(parse_harbor_toml(&raw)?
+            .into_case_spec(Some(CaseId::new("net")?))?
+            .allow_internet)
+    };
+    let public = "network_mode = \"public\"";
+    let offline = "network_mode = \"no-network\"";
+    assert!(network(public, "")?);
+    assert!(!network(offline, "")?);
+    assert!(!network("network_mode = \"allowlist\"", "")?);
+    assert!(!network(public, offline)?);
+    assert!(network(offline, public)?);
+
+    let steps = parse_harbor_toml("[[steps]]\nname = \"one\"\n")?;
+    assert!(matches!(
+        steps.into_case_spec(Some(CaseId::new("steps")?)),
+        Err(HarborError::MultiStep)
+    ));
     Ok(())
 }
 

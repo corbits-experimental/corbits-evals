@@ -281,7 +281,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "eval_import_harbor",
-            "description": "Imports a Harbor 1.4 task directory (task.toml + instruction.md + tests/test.sh) into a CaseSpec.",
+            "description": "Imports a Harbor 1.x single-step task directory (task.toml + instruction.md + tests/test.sh) into a CaseSpec.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_dir"],
