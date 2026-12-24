@@ -39,6 +39,8 @@ pub const MAX_ASSERTION_FILE_BYTES: u64 = 1024 * 1024;
 pub struct GenericTrialPayload {
     pub output: Option<serde_json::Value>,
     pub text: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
     pub prompt_tokens: u64,
     pub total_tokens: u64,
     pub tool_calls: u32,
@@ -231,7 +233,7 @@ pub fn score_generic_case(params: &ScoreGenericCaseParams<'_>) -> CaseTrialResul
         finding_score: None,
         candidate_count: 0,
         golden_count: params.case.golden_findings.len(),
-        latency_ms: params.latency_ms,
+        latency_ms: params.payload.latency_ms.unwrap_or(params.latency_ms),
         error: params.error.clone(),
         prompt_tokens: params.payload.effective_prompt_tokens(),
         total_tokens: params.payload.effective_total_tokens(),
@@ -362,7 +364,7 @@ pub async fn score_triage_case(
         state_after: params.state_after,
         extra_matches: &extra_matches,
         trial: params.trial,
-        latency_ms: params.latency_ms,
+        latency_ms: params.report.latency_ms.unwrap_or(params.latency_ms),
         error,
     };
     let mut result = score_triage_case_core(&input).map_err(|e| e.to_string())?;

@@ -2295,3 +2295,75 @@ fn cli_run_baseline_gate_passes_flaky_match_and_strict_rejects() -> TestResult {
     assert!(String::from_utf8_lossy(&regress_run.stdout).contains("REGRESSION"));
     Ok(())
 }
+
+#[test]
+fn cli_run_uses_reported_latency_ms_for_results_and_budget() -> TestResult {
+    let dir = TempDir::new()?;
+    let suite_path = dir.path().join("latency-suite.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "reported-latency",
+            "cases": [{
+                "id": "action-latency",
+                "assertions": [{ "kind": "exit_code", "expected": 0 }]
+            }]
+        })
+        .to_string(),
+    )?;
+    let suite_str = suite_path.to_str().ok_or("bad suite path")?;
+    let base_out = dir.path().join("base.json");
+    let cand_out = dir.path().join("cand.json");
+    let base_str = base_out.to_str().ok_or("bad base path")?;
+    let cand_str = cand_out.to_str().ok_or("bad cand path")?;
+
+    let base_cmd = r#"printf '{"output":{"ok":true},"latency_ms":100}\n' > "$CEVAL_OUTPUT_FILE""#;
+    let cand_cmd = r#"printf '{"output":{"ok":true},"latency_ms":350}\n' > "$CEVAL_OUTPUT_FILE""#;
+
+    let base_run = scrubbed_cmd()
+        .args(["run", suite_str, "--cmd", base_cmd, "--out", base_str])
+        .output()?;
+    assert!(
+        base_run.status.success(),
+        "baseline run failed: {}",
+        String::from_utf8_lossy(&base_run.stderr)
+    );
+    let base_json: Value = serde_json::from_slice(&fs::read(&base_out)?)?;
+    assert_eq!(
+        base_json.pointer("/trials/0/latency_ms"),
+        Some(&Value::from(100))
+    );
+
+    let cand_run = scrubbed_cmd()
+        .args([
+            "run",
+            suite_str,
+            "--cmd",
+            cand_cmd,
+            "--baseline",
+            base_str,
+            "--max-latency-ratio",
+            "2.0",
+            "--out",
+            cand_str,
+        ])
+        .output()?;
+    assert_eq!(
+        cand_run.status.code(),
+        Some(1),
+        "expected exit 1 on latency budget breach, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&cand_run.stdout),
+        String::from_utf8_lossy(&cand_run.stderr)
+    );
+    let cand_json: Value = serde_json::from_slice(&fs::read(&cand_out)?)?;
+    assert_eq!(
+        cand_json.pointer("/trials/0/latency_ms"),
+        Some(&Value::from(350))
+    );
+    let cand_stdout = String::from_utf8_lossy(&cand_run.stdout);
+    assert!(
+        cand_stdout.contains("action-latency") && cand_stdout.contains("mean_latency_ms"),
+        "expected case latency budget reason in output:\n{cand_stdout}"
+    );
+    Ok(())
+}

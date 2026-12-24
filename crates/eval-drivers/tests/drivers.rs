@@ -1328,6 +1328,7 @@ fn generic_assertion_collector_scores_and_rejects_path_traversal() -> TestResult
     let payload = GenericTrialPayload {
         output: Some(serde_json::json!({ "result": { "status": "ok" } })),
         text: None,
+        latency_ms: None,
         prompt_tokens: 0,
         total_tokens: 0,
         tool_calls: 0,

@@ -70,12 +70,13 @@ SHOT="artifacts/${CEVAL_CASE_ID}-t${CEVAL_TRIAL}.png"
   --input "$CEVAL_INPUT" --screenshot "$SHOT" --out "$CEVAL_OUTPUT_FILE"
 ```
 
-Write trial output, telemetry, and relative artifact paths as JSON to `$CEVAL_OUTPUT_FILE`:
+Write trial output, telemetry, and relative artifact paths as JSON to `$CEVAL_OUTPUT_FILE` (optional `latency_ms` replaces wall time so app startup does not hide slow actions):
 
 ```json
 {
   "output": { "status": "ok", "total": 80 },
   "text": "Applied SAVE20. New total is $80.",
+  "latency_ms": 140,
   "prompt_tokens": 420,
   "total_tokens": 580,
   "tool_calls": 2,

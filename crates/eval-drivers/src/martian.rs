@@ -73,6 +73,8 @@ pub struct TriageReport {
     pub failed_analyzers: Vec<serde_json::Value>,
     pub findings: Vec<TriageReportFinding>,
     pub metrics: Option<TriageMetricsPayload>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
     pub prompt_tokens: u64,
     pub total_tokens: u64,
     pub tool_calls: u32,
