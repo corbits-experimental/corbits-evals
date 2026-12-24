@@ -158,7 +158,7 @@ pub(crate) fn run(args: &BenchArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         print_human_bench(&report);
     }
@@ -378,7 +378,7 @@ fn sanitize_case_id(raw: &str) -> Result<CaseId, String> {
     if cleaned.len() > MAX_CASE_ID_BYTES {
         let digest = sha256_bytes(raw.as_bytes());
         let suffix = digest.as_str().get(..16).unwrap_or("0");
-        let prefix_cap = MAX_CASE_ID_BYTES.saturating_sub(suffix.len() + 1);
+        let prefix_cap = MAX_CASE_ID_BYTES.saturating_sub(suffix.len().saturating_add(1));
         let prefix = cleaned
             .get(..prefix_cap)
             .unwrap_or(&cleaned)
@@ -447,7 +447,7 @@ fn print_human_bench(rep: &BenchReport) {
             ),
         ));
     }
-    println!("{}", crate::output::render_card("Sealed Bench", &rows, &[]));
+    crate::output::write_stdout_line(&crate::output::render_card("Sealed Bench", &rows, &[]));
 }
 
 #[cfg(test)]

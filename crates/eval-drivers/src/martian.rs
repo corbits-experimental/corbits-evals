@@ -292,7 +292,7 @@ impl TriageReport {
                     item.title
                 );
                 Finding {
-                    id: format!("f-{}", idx + 1),
+                    id: format!("f-{}", idx.saturating_add(1)),
                     fingerprint: sha256_bytes(fp_src.as_bytes()).as_str().to_owned(),
                     file: item.path.clone(),
                     line: item.start_line,
@@ -326,7 +326,7 @@ impl TriageReport {
 
     /// Determines fail-closed [`TrialStatus`] from analyzer failures.
     #[must_use]
-    pub fn trial_status(&self) -> TrialStatus {
+    pub const fn trial_status(&self) -> TrialStatus {
         if self.failed_analyzers.is_empty() {
             TrialStatus::Completed
         } else {
@@ -571,7 +571,8 @@ pub fn score_one_martian_pr(
                 candidate_idx: member_idx,
             });
             used_candidates.insert(member_idx);
-            *candidate_hit_counts.entry(member_idx).or_insert(0) += 1;
+            let entry = candidate_hit_counts.entry(member_idx).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
     }
 
@@ -778,12 +779,12 @@ fn compute_prf(true_pos: usize, false_pos: usize, false_neg: usize) -> (f64, f64
     let hits = usize_to_f64(true_pos);
     let false_alarms = usize_to_f64(false_pos);
     let misses = usize_to_f64(false_neg);
-    let precision = if true_pos + false_pos == 0 {
+    let precision = if true_pos.saturating_add(false_pos) == 0 {
         0.0
     } else {
         hits / (hits + false_alarms)
     };
-    let recall = if true_pos + false_neg == 0 {
+    let recall = if true_pos.saturating_add(false_neg) == 0 {
         0.0
     } else {
         hits / (hits + misses)

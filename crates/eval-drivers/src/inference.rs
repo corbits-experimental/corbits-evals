@@ -1,9 +1,11 @@
-//! Pure-Rust Gate 3 Corbits Core `inference` port adapters for `OpenAI` Responses API
-//! (`/v1/responses`), Google Gen AI (`generateContent`), Anthropic Messages (`/v1/messages`),
-//! and `OpenAI`-compatible Chat Completions (local Qwen4).
+//! Pure-Rust Gate 3 Corbits Core `inference` port adapters.
+//!
+//! Supports the `OpenAI` Responses API (`/v1/responses`), Google Gen AI
+//! (`generateContent`), Anthropic Messages (`/v1/messages`), and
+//! `OpenAI`-compatible Chat Completions (local Qwen4).
 
 use std::fs::File;
-use std::io::Read;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1294,7 +1296,7 @@ fn parse_openai_chat(
     })
 }
 
-fn role_str(role: InferenceRole) -> &'static str {
+const fn role_str(role: InferenceRole) -> &'static str {
     match role {
         InferenceRole::System => "system",
         InferenceRole::User => "user",

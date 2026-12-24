@@ -185,7 +185,7 @@ fn replace_literal(input: &str, needle: &str, replacement: &str) -> (String, u64
         }
         out.push_str(replacement);
         count = count.saturating_add(1);
-        rest = rest.get(pos + needle.len()..).unwrap_or("");
+        rest = rest.get(pos.saturating_add(needle.len())..).unwrap_or("");
     }
     out.push_str(rest);
     (out, count)
@@ -204,24 +204,27 @@ fn redact_pem_blocks(input: &str) -> (String, u64) {
     let mut cursor = 0usize;
 
     while let Some(rel_start) = input.get(cursor..).and_then(|s| s.find(BEGIN_PREFIX)) {
-        let start = cursor + rel_start;
-        let header_slice = input.get(start + BEGIN_PREFIX.len()..).unwrap_or("");
+        let start = cursor.saturating_add(rel_start);
+        let header_start = start.saturating_add(BEGIN_PREFIX.len());
+        let header_slice = input.get(header_start..).unwrap_or("");
         let Some(header_end_rel) = header_slice.find(DASHES) else {
             break;
         };
         let header_label = header_slice.get(..header_end_rel).unwrap_or("");
+        let after_header = header_start
+            .saturating_add(header_end_rel)
+            .saturating_add(DASHES.len());
         if header_label.contains('\n')
             || header_label.contains('\r')
             || !header_label.contains("PRIVATE KEY")
         {
-            let advance = start + BEGIN_PREFIX.len() + header_end_rel + DASHES.len();
-            if let Some(chunk) = input.get(cursor..advance) {
+            if let Some(chunk) = input.get(cursor..after_header) {
                 out.push_str(chunk);
             }
-            cursor = advance;
+            cursor = after_header;
             continue;
         }
-        let body_start = start + BEGIN_PREFIX.len() + header_end_rel + DASHES.len();
+        let body_start = after_header;
         let end_marker = format!("{END_PREFIX}{header_label}{DASHES}");
         if let Some(prefix) = input.get(cursor..start) {
             out.push_str(prefix);
@@ -229,7 +232,9 @@ fn redact_pem_blocks(input: &str) -> (String, u64) {
         out.push_str(REDACTED_PEM);
         count = count.saturating_add(1);
         if let Some(end_rel) = input.get(body_start..).and_then(|s| s.find(&end_marker)) {
-            cursor = body_start + end_rel + end_marker.len();
+            cursor = body_start
+                .saturating_add(end_rel)
+                .saturating_add(end_marker.len());
         } else {
             // Unterminated PEM private key block: redact through the end of the input.
             cursor = input.len();
@@ -250,21 +255,21 @@ fn redact_bearer_tokens(input: &str) -> (String, u64) {
 
     while i < bytes.len() {
         let starts_bearer = bytes
-            .get(i..i + 7)
+            .get(i..i.saturating_add(7))
             .is_some_and(|w| w.eq_ignore_ascii_case(b"bearer "));
         let prev_ok = i == 0
             || bytes
-                .get(i - 1)
+                .get(i.saturating_sub(1))
                 .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_');
 
         if starts_bearer && prev_ok {
-            let mut tok_start = i + 7;
+            let mut tok_start = i.saturating_add(7);
             while bytes.get(tok_start).is_some_and(|&b| b == b' ') {
-                tok_start += 1;
+                tok_start = tok_start.saturating_add(1);
             }
             let mut tok_end = tok_start;
             while bytes.get(tok_end).is_some_and(|&b| is_bearer_token_byte(b)) {
-                tok_end += 1;
+                tok_end = tok_end.saturating_add(1);
             }
             let tok_len = tok_end.saturating_sub(tok_start);
             let is_already_redacted = input
@@ -282,7 +287,7 @@ fn redact_bearer_tokens(input: &str) -> (String, u64) {
         }
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         } else {
             break;
         }
@@ -299,7 +304,7 @@ fn redact_prefixed_secrets(input: &str) -> (String, u64) {
     while i < bytes.len() {
         let boundary = i == 0
             || bytes
-                .get(i - 1)
+                .get(i.saturating_sub(1))
                 .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'-');
 
         if boundary && let Some(end) = match_secret_prefix(input, i) {
@@ -310,7 +315,7 @@ fn redact_prefixed_secrets(input: &str) -> (String, u64) {
         }
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         } else {
             break;
         }
@@ -323,9 +328,9 @@ fn match_secret_prefix(input: &str, start: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     for &(prefix, min_len) in SECRET_PREFIXES {
         if slice.starts_with(prefix) {
-            let mut end = start + prefix.len();
+            let mut end = start.saturating_add(prefix.len());
             while bytes.get(end).is_some_and(|&b| is_secret_token_byte(b)) {
-                end += 1;
+                end = end.saturating_add(1);
             }
             if end.saturating_sub(start) >= min_len {
                 return Some(end);
@@ -344,7 +349,7 @@ fn redact_jwts(input: &str) -> (String, u64) {
     while i < bytes.len() {
         let boundary = i == 0
             || bytes
-                .get(i - 1)
+                .get(i.saturating_sub(1))
                 .is_none_or(|&b| !is_base64url_byte(b) && b != b'.');
         if boundary
             && input.get(i..).is_some_and(|s| s.starts_with("eyJ"))
@@ -357,7 +362,7 @@ fn redact_jwts(input: &str) -> (String, u64) {
         }
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         } else {
             break;
         }
@@ -370,12 +375,12 @@ fn match_jwt_span(bytes: &[u8], start: usize) -> Option<usize> {
     if seg1_end.saturating_sub(start) < 4 || bytes.get(seg1_end) != Some(&b'.') {
         return None;
     }
-    let seg2_start = seg1_end + 1;
+    let seg2_start = seg1_end.saturating_add(1);
     let seg2_end = scan_base64url(bytes, seg2_start);
     if seg2_end.saturating_sub(seg2_start) < 4 || bytes.get(seg2_end) != Some(&b'.') {
         return None;
     }
-    let seg3_start = seg2_end + 1;
+    let seg3_start = seg2_end.saturating_add(1);
     let seg3_end = scan_base64url(bytes, seg3_start);
     if seg3_end.saturating_sub(seg3_start) < 4 {
         return None;
@@ -385,7 +390,7 @@ fn match_jwt_span(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn scan_base64url(bytes: &[u8], mut idx: usize) -> usize {
     while bytes.get(idx).is_some_and(|&b| is_base64url_byte(b)) {
-        idx += 1;
+        idx = idx.saturating_add(1);
     }
     idx
 }
@@ -399,7 +404,7 @@ fn redact_emails(input: &str) -> (String, u64) {
     while i < bytes.len() {
         let prev_ok = i == 0
             || bytes
-                .get(i - 1)
+                .get(i.saturating_sub(1))
                 .is_none_or(|&b| !is_email_local_byte(b) && b != b'@');
         if prev_ok
             && bytes.get(i).is_some_and(|&b| b.is_ascii_alphanumeric())
@@ -412,7 +417,7 @@ fn redact_emails(input: &str) -> (String, u64) {
         }
         if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         } else {
             break;
         }
@@ -423,30 +428,30 @@ fn redact_emails(input: &str) -> (String, u64) {
 fn match_email_span(bytes: &[u8], start: usize) -> Option<usize> {
     let mut idx = start;
     while bytes.get(idx).is_some_and(|&b| is_email_local_byte(b)) {
-        idx += 1;
+        idx = idx.saturating_add(1);
     }
     if idx == start || bytes.get(idx) != Some(&b'@') {
         return None;
     }
-    let domain_start = idx + 1;
+    let domain_start = idx.saturating_add(1);
     idx = domain_start;
     let mut label_len = 0usize;
 
     while let Some(&b) = bytes.get(idx) {
         if b.is_ascii_alphanumeric() || b == b'-' {
-            label_len += 1;
-            idx += 1;
+            label_len = label_len.saturating_add(1);
+            idx = idx.saturating_add(1);
         } else if b == b'.' && label_len > 0 {
             label_len = 0;
-            idx += 1;
+            idx = idx.saturating_add(1);
         } else {
             break;
         }
     }
 
     // Preserve sentence-ending punctuation outside the redacted email span.
-    while idx > domain_start && bytes.get(idx - 1) == Some(&b'.') {
-        idx -= 1;
+    while idx > domain_start && bytes.get(idx.saturating_sub(1)) == Some(&b'.') {
+        idx = idx.saturating_sub(1);
     }
 
     let domain = bytes.get(domain_start..idx)?;
@@ -454,7 +459,7 @@ fn match_email_span(bytes: &[u8], start: usize) -> Option<usize> {
     if last_dot == 0 {
         return None;
     }
-    let tld = domain.get(last_dot + 1..)?;
+    let tld = domain.get(last_dot.saturating_add(1)..)?;
     if tld.len() < 2 || !tld.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
@@ -587,25 +592,25 @@ fn collapse_consecutive_retries(entries: &[LogEntry]) -> (Vec<LogEntry>, usize) 
     let mut i = 0usize;
 
     while i < entries.len() {
-        if let (Some(first), Some(second)) = (entries.get(i), entries.get(i + 1))
+        if let (Some(first), Some(second)) = (entries.get(i), entries.get(i.saturating_add(1)))
             && let Some(sig) = paired_turn_signature(&first.event, &second.event)
         {
             if last_pair_sig.as_ref() == Some(&sig) {
                 removed = removed.saturating_add(2);
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
             last_pair_sig = Some(sig);
             out.push(first.clone());
             out.push(second.clone());
-            i += 2;
+            i = i.saturating_add(2);
             continue;
         }
         if let Some(item) = entries.get(i) {
             last_pair_sig = None;
             out.push(item.clone());
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 
     (out, removed)

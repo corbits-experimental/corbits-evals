@@ -436,12 +436,12 @@ pub fn score_findings_indexed(
     let false_pos = count_to_f64(fp)?;
     let false_neg = count_to_f64(fn_count)?;
 
-    let precision = if tp + fp == 0 {
+    let precision = if tp.saturating_add(fp) == 0 {
         if golden_count == 0 { 1.0 } else { 0.0 }
     } else {
         true_pos / (true_pos + false_pos)
     };
-    let recall = if tp + fn_count == 0 {
+    let recall = if tp.saturating_add(fn_count) == 0 {
         1.0
     } else {
         true_pos / (true_pos + false_neg)
@@ -473,13 +473,13 @@ pub fn pass_at_k(n: u32, c: u32, k: u32) -> Result<f64, GradeError> {
     if k == 0 || k > n || c > n {
         return Err(GradeError::InvalidPassParams { n, c, k });
     }
-    let failures = n - c;
+    let failures = n.saturating_sub(c);
     if failures < k {
         return Ok(1.0);
     }
     let mut prob_all_fail = 1.0_f64;
     for i in 0..k {
-        prob_all_fail *= f64::from(failures - i) / f64::from(n - i);
+        prob_all_fail *= f64::from(failures.saturating_sub(i)) / f64::from(n.saturating_sub(i));
     }
     Ok((1.0 - prob_all_fail).clamp(0.0, 1.0))
 }
@@ -497,7 +497,7 @@ pub fn pass_pow_k(n: u32, c: u32, k: u32) -> Result<f64, GradeError> {
     }
     let mut prob_all_pass = 1.0_f64;
     for i in 0..k {
-        prob_all_pass *= f64::from(c - i) / f64::from(n - i);
+        prob_all_pass *= f64::from(c.saturating_sub(i)) / f64::from(n.saturating_sub(i));
     }
     Ok(prob_all_pass.clamp(0.0, 1.0))
 }
@@ -557,8 +557,8 @@ pub fn clustered_standard_error(
 
     let mut sum_sq_residuals = 0.0_f64;
     for &(n_g, s_g) in &cluster_totals {
-        let residual = count_to_f64(s_g)? - count_to_f64(n_g)? * mean;
-        sum_sq_residuals += residual * residual;
+        let residual = count_to_f64(n_g)?.mul_add(-mean, count_to_f64(s_g)?);
+        sum_sq_residuals = residual.mul_add(residual, sum_sq_residuals);
     }
 
     let m_f = count_to_f64(m)?;

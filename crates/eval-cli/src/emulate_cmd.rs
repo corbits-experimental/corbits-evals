@@ -143,11 +143,11 @@ pub(crate) async fn run(args: EmulateArgs) -> Result<(), String> {
             "startup_ms": startup_ms,
             "state_hash": state_hash.as_str(),
         });
-        println!("{banner}");
+        crate::output::write_stdout_line(&banner.to_string());
     } else {
-        println!(
+        crate::output::write_stdout_line(&format!(
             "ceval emulate [github] listening on {url} (startup {startup_ms:.2}ms, state_hash={state_hash})"
-        );
+        ));
     }
     let _ = std::io::stdout().flush();
 
@@ -396,7 +396,7 @@ async fn handle_sim_http(State(state): State<AppState>, req: Request) -> Respons
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-fn map_http_method(method: &Method) -> Option<HttpMethod> {
+const fn map_http_method(method: &Method) -> Option<HttpMethod> {
     match *method {
         Method::GET => Some(HttpMethod::Get),
         Method::POST => Some(HttpMethod::Post),
@@ -428,11 +428,14 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'%'
-            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(&hi), Some(&lo)) = (
+                bytes.get(i.saturating_add(1)),
+                bytes.get(i.saturating_add(2)),
+            )
             && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
         {
             out.push((h << 4) | l);
-            i += 3;
+            i = i.saturating_add(3);
             continue;
         }
         if b == b'+' {
@@ -440,16 +443,16 @@ fn percent_decode(input: &str) -> String {
         } else {
             out.push(b);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
         _ => None,
     }
 }

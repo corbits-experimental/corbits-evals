@@ -222,7 +222,7 @@ pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         print_suite_summary(&result, &artifact_warnings, args.strict);
     }
@@ -920,16 +920,13 @@ async fn execute_case_step(
         score_generic_subject_outcome(case, trial, work_dir, &subject_out, &output_file)
     } else {
         let (report, status_override, error) = decode_subject_outcome(&subject_out, &output_file);
-        let judge_cfg = if ctx.system_one.is_some() || ctx.inference.is_some() {
-            Some(JudgeConfig {
+        let judge_cfg =
+            (ctx.system_one.is_some() || ctx.inference.is_some()).then(|| JudgeConfig {
                 system_one: ctx.system_one.as_ref(),
                 inference: ctx.inference.as_ref(),
                 judge_model: &ctx.judge_model,
                 pair_cache: ctx.pair_cache.as_ref(),
-            })
-        } else {
-            None
-        };
+            });
 
         score_triage_case(ScoreTriageCaseParams {
             case,
@@ -974,7 +971,7 @@ fn persist_trial_artifacts(
                 "warning: missing artifact for {} trial {}: {raw}",
                 trial_result.case_id, trial_result.trial
             );
-            eprintln!("{msg}");
+            crate::output::write_stderr_line(&msg);
             warnings.push(msg);
             continue;
         };
@@ -995,7 +992,7 @@ fn persist_trial_artifacts(
                 "warning: failed to persist artifact for {} trial {}: {raw} ({err})",
                 trial_result.case_id, trial_result.trial
             );
-            eprintln!("{msg}");
+            crate::output::write_stderr_line(&msg);
             warnings.push(msg);
             continue;
         }
@@ -1020,7 +1017,7 @@ fn persist_trial_artifacts(
                 "warning: failed to persist artifact for {} trial {}: {raw} ({err})",
                 trial_result.case_id, trial_result.trial
             );
-            eprintln!("{msg}");
+            crate::output::write_stderr_line(&msg);
             warnings.push(msg);
             continue;
         }
@@ -1157,13 +1154,18 @@ fn copy_state_entry(
     let meta = std::fs::symlink_metadata(entry_path)
         .map_err(|e| format!("failed to stat {}: {e}", entry_path.display()))?;
     let ft = meta.file_type();
+    #[expect(
+        clippy::filetype_is_file,
+        reason = "only regular files should be copied into trial state; fifos, sockets, and devices are rejected"
+    )]
+    let is_regular_file = ft.is_file();
     if ft.is_symlink() {
         copy_state_symlink(canonical_root, dst_root, entry_path, dst_path)?;
     } else if ft.is_dir() {
         std::fs::create_dir_all(dst_path)
             .map_err(|e| format!("failed to create directory {}: {e}", dst_path.display()))?;
         stack.push((entry_path.to_path_buf(), dst_path.to_path_buf()));
-    } else if ft.is_file() {
+    } else if is_regular_file {
         std::fs::copy(entry_path, dst_path).map_err(|e| {
             format!(
                 "failed to copy {} to {}: {e}",
@@ -1543,12 +1545,14 @@ fn substitute_command_template(template: &str) -> String {
     let mut escaped = false;
     let mut idx = 0usize;
 
-    while idx < template.len() {
-        let rest = &template[idx..];
+    while let Some(rest) = template.get(idx..) {
+        if rest.is_empty() {
+            break;
+        }
         if escaped {
             if let Some(ch) = rest.chars().next() {
                 rendered.push(ch);
-                idx += ch.len_utf8();
+                idx = idx.saturating_add(ch.len_utf8());
             }
             escaped = false;
             continue;
@@ -1572,7 +1576,7 @@ fn substitute_command_template(template: &str) -> String {
                     rendered.push_str("}\"'");
                 }
             }
-            idx += token.len();
+            idx = idx.saturating_add(token.len());
             continue;
         }
 
@@ -1587,7 +1591,7 @@ fn substitute_command_template(template: &str) -> String {
             _ => {}
         }
         rendered.push(ch);
-        idx += ch.len_utf8();
+        idx = idx.saturating_add(ch.len_utf8());
     }
 
     rendered
@@ -1676,7 +1680,7 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
         blocks.push(warnings.join("\n"));
     }
     let title = format!("Suite Run: {}", result.suite_name);
-    println!("{}", crate::output::render_card(&title, &rows, &blocks));
+    crate::output::write_stdout_line(&crate::output::render_card(&title, &rows, &blocks));
 }
 
 fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &SuiteRunResult) {

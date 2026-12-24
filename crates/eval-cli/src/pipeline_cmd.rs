@@ -18,7 +18,7 @@ use eval_core::export::{
 use eval_core::keys::{CaseId, RunId};
 use eval_core::label::{LabelRule, default_label_rules, label_run};
 use eval_core::otel::{IngestOptions, TraceFormat, ingest_trace};
-use eval_core::protocol::{LogStore, RunLog};
+use eval_core::protocol::{LogStore as _, RunLog};
 use eval_drivers::store::{
     DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_ENTRIES, FsLogStore, atomic_write_file,
     read_file_bounded, read_jsonl_bounded,
@@ -285,14 +285,15 @@ pub(crate) fn run_ingest(args: &IngestArgs) -> Result<(), String> {
     };
 
     let report = ingest_trace(&raw, &opts).map_err(|e| e.to_string())?;
-    let mut persisted = false;
-    if let Some(store_path) = &args.store {
+    let persisted = if let Some(store_path) = &args.store {
         let mut store = FsLogStore::open(store_path).map_err(|e| e.to_string())?;
         store
             .write_run_atomic(&report.run_log.run_id, &report.run_log.entries)
             .map_err(|e| e.to_string())?;
-        persisted = true;
-    }
+        true
+    } else {
+        false
+    };
 
     let summary = IngestSummary {
         detected_format: report.detected_format,
@@ -309,7 +310,7 @@ pub(crate) fn run_ingest(args: &IngestArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         let rows = [
             ("Format", format!("{:?}", summary.detected_format)),
@@ -324,10 +325,7 @@ pub(crate) fn run_ingest(args: &IngestArgs) -> Result<(), String> {
             ),
             ("Persisted", summary.persisted.to_string()),
         ];
-        println!(
-            "{}",
-            crate::output::render_card("Ingest Summary", &rows, &[])
-        );
+        crate::output::write_stdout_line(&crate::output::render_card("Ingest Summary", &rows, &[]));
     }
     Ok(())
 }
@@ -388,7 +386,7 @@ pub(crate) fn run_clean(args: &CleanArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         let mut rows = vec![
             ("Status", crate::output::render_badge_pass("CLEANED")),
@@ -403,10 +401,7 @@ pub(crate) fn run_clean(args: &CleanArgs) -> Result<(), String> {
         if let Some(path) = &summary.persisted_path {
             rows.push(("Output", path.clone()));
         }
-        println!(
-            "{}",
-            crate::output::render_card("Clean Summary", &rows, &[])
-        );
+        crate::output::write_stdout_line(&crate::output::render_card("Clean Summary", &rows, &[]));
     }
     Ok(())
 }
@@ -430,7 +425,7 @@ pub(crate) fn run_label(args: &LabelArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         let status_badge = if report.labels.is_empty() {
             crate::output::render_badge_pass("CLEAN")
@@ -460,10 +455,11 @@ pub(crate) fn run_label(args: &LabelArgs) -> Result<(), String> {
                 &[],
             ));
         }
-        println!(
-            "{}",
-            crate::output::render_card("Label Summary", &rows, &blocks)
-        );
+        crate::output::write_stdout_line(&crate::output::render_card(
+            "Label Summary",
+            &rows,
+            &blocks,
+        ));
     }
     Ok(())
 }
@@ -492,7 +488,7 @@ pub(crate) fn run_blend(args: &BlendArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         let summary = [
             ("Strategy", result.strategy.clone()),
@@ -519,10 +515,11 @@ pub(crate) fn run_blend(args: &BlendArgs) -> Result<(), String> {
             table_rows,
             &[2, 3, 4, 5],
         );
-        println!(
-            "{}",
-            crate::output::render_card("Blend Ranking", &summary, &[table])
-        );
+        crate::output::write_stdout_line(&crate::output::render_card(
+            "Blend Ranking",
+            &summary,
+            &[table],
+        ));
     }
     Ok(())
 }
@@ -549,7 +546,7 @@ pub(crate) fn run_export(args: &ExportArgs) -> Result<(), String> {
     }
 
     if args.token_only {
-        println!("{token}");
+        crate::output::write_stdout_line(&token);
         return Ok(());
     }
 
@@ -564,13 +561,13 @@ pub(crate) fn run_export(args: &ExportArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
-        println!(
+        crate::output::write_stdout_line(&format!(
             "Exported {} ({} bytes, state_hash={})",
             summary.source_run_id, summary.token_bytes, summary.source_state_hash
-        );
-        println!("{}", summary.token);
+        ));
+        crate::output::write_stdout_line(&summary.token);
     }
     Ok(())
 }
@@ -688,16 +685,16 @@ fn run_export_decode(
 
     if json_out {
         let rendered = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
-        println!(
+        crate::output::write_stdout_line(&format!(
             "Decoded static eval: run={} case={} entries={} checks={} state_hash={}",
             manifest.source_run_id,
             manifest.case_id,
             manifest.run_log.entries.len(),
             manifest.checks.len(),
             manifest.source_state_hash
-        );
+        ));
     }
     Ok(())
 }

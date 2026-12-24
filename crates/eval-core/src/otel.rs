@@ -86,9 +86,10 @@ struct TraceBuilder {
 const DEFAULT_MODEL: &str = "unknown";
 const DEFAULT_CASE_ID: &str = "ingested/trace";
 
-/// Ingests an external trace payload (`OTLP/JSON`, `PostHog` `$ai_*`, Claude Code JSONL,
-/// Codex CLI rollout JSONL, or AGY JSONL) into a deterministic Corbits Core [`RunLog`]
-/// and verifies it with [`replay`] before returning.
+/// Ingests an external trace payload into a verified Corbits Core [`RunLog`].
+///
+/// Supports `OTLP/JSON`, `PostHog` `$ai_*`, Claude Code JSONL, Codex CLI rollout
+/// JSONL, and AGY JSONL formats, and verifies the resulting log with [`replay`].
 ///
 /// # Errors
 /// Returns [`OtelError`] on empty input, malformed JSON, unsupported format, empty trace,
@@ -185,7 +186,7 @@ pub fn ingest_trace(raw: &str, opts: &IngestOptions) -> Result<IngestReport, Ote
 }
 
 impl TraceBuilder {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             events: Vec::new(),
             seen_ids: BTreeSet::new(),
@@ -1774,7 +1775,7 @@ fn as_u64(val: &Value) -> Option<u64> {
 }
 
 fn as_u32(val: &Value) -> Option<u32> {
-    as_u64(val).and_then(|v| u32::try_from(v).ok())
+    u32::try_from(as_u64(val)?).ok()
 }
 
 fn as_f64(val: &Value) -> Option<f64> {
@@ -1787,7 +1788,11 @@ fn as_f64(val: &Value) -> Option<f64> {
     None
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "seconds is checked finite and positive before rounding to u64"
+)]
 fn seconds_to_ms(seconds: f64) -> u64 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
@@ -1795,7 +1800,11 @@ fn seconds_to_ms(seconds: f64) -> u64 {
     (seconds * 1_000.0).round() as u64
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "usd is checked finite and positive before rounding to u64"
+)]
 fn usd_to_micros(usd: f64) -> u64 {
     if !usd.is_finite() || usd <= 0.0 {
         return 0;

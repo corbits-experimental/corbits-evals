@@ -7,8 +7,8 @@ use std::process::Command;
 use eval_core::grade::TrialStatus;
 use eval_core::keys::{CaseId, RunId, SetupHash, StepSeq, sha256_bytes};
 use eval_core::protocol::{
-    BlobStore, InferenceContentPart, InferenceFailureKind, InferenceMessage, InferenceRequest,
-    InferenceRole, LogEntry, LogEvent, LogStore, RunFinishStatus, StopReason, SystemOneBand,
+    BlobStore as _, InferenceContentPart, InferenceFailureKind, InferenceMessage, InferenceRequest,
+    InferenceRole, LogEntry, LogEvent, LogStore as _, RunFinishStatus, StopReason, SystemOneBand,
     SystemOneQuestion, ToolSpec,
 };
 use eval_core::suite::{AssertionTarget, CaseAssertion, SuiteCase, evaluate_case_assertions};
@@ -40,7 +40,7 @@ use eval_drivers::system_one::{
 };
 use eval_sim::config::{CommentSeed, GitHubSeed, IssueSeed, PullSeed, RepoSeed};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -766,14 +766,17 @@ async fn require_loopback_or_skip(
         )
         .into());
     }
-    eprintln!("sandbox blocks loopback connect (EPERM); skipping {label}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("sandbox blocks loopback connect (EPERM); skipping {label}\n"),
+    );
     Ok(false)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
+        .map(|pos| pos.saturating_add(4))
 }
 
 fn parse_content_length(header_bytes: &[u8]) -> usize {

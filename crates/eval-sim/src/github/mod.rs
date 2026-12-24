@@ -390,7 +390,7 @@ impl GitHubSim {
     }
 
     /// Overrides the deterministic logical clock (Unix epoch milliseconds).
-    pub fn set_clock_ms(&mut self, unix_ms: i64) {
+    pub const fn set_clock_ms(&mut self, unix_ms: i64) {
         self.logical_clock_ms = unix_ms;
     }
 
@@ -516,7 +516,7 @@ impl GitHubSim {
         false
     }
 
-    fn alloc_id(&mut self) -> u64 {
+    const fn alloc_id(&mut self) -> u64 {
         let id = self.next_global_id;
         self.next_global_id = self.next_global_id.saturating_add(1);
         id
@@ -589,7 +589,13 @@ fn slice_page(
     if pag.page < total_pages {
         links.push(format!(
             "<{}>; rel=\"next\"",
-            build_page_url(base_url, path, query, pag.page + 1, pag.per_page)
+            build_page_url(
+                base_url,
+                path,
+                query,
+                pag.page.saturating_add(1),
+                pag.per_page,
+            )
         ));
         links.push(format!(
             "<{}>; rel=\"last\"",
@@ -603,7 +609,13 @@ fn slice_page(
         ));
         links.push(format!(
             "<{}>; rel=\"prev\"",
-            build_page_url(base_url, path, query, pag.page - 1, pag.per_page)
+            build_page_url(
+                base_url,
+                path,
+                query,
+                pag.page.saturating_sub(1),
+                pag.per_page,
+            )
         ));
     }
 
@@ -686,28 +698,31 @@ fn percent_decode_basic(input: &str) -> String {
     while let Some(&b) = bytes.get(idx) {
         if b == b'+' {
             out.push(b' ');
-            idx += 1;
+            idx = idx.saturating_add(1);
             continue;
         }
         if b == b'%'
-            && let (Some(&hi), Some(&lo)) = (bytes.get(idx + 1), bytes.get(idx + 2))
+            && let (Some(&hi), Some(&lo)) = (
+                bytes.get(idx.saturating_add(1)),
+                bytes.get(idx.saturating_add(2)),
+            )
             && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
         {
             out.push((h << 4) | l);
-            idx += 3;
+            idx = idx.saturating_add(3);
             continue;
         }
         out.push(b);
-        idx += 1;
+        idx = idx.saturating_add(1);
     }
     String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
         _ => None,
     }
 }

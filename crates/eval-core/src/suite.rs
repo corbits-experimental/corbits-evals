@@ -1356,7 +1356,7 @@ pub fn aggregate_suite_results(
             acc.true_pos,
             acc.false_pos,
             acc.false_neg,
-            acc.true_pos + acc.false_neg == 0,
+            acc.true_pos.saturating_add(acc.false_neg) == 0,
         )
     };
     let (mean_pass_at_k, mean_pass_pow_k) = if acc.pass_k_counted == 0 {
@@ -1537,12 +1537,12 @@ fn compute_prf(tp: usize, fp: usize, fn_count: usize, no_golden: bool) -> (f64, 
     let hits = usize_to_f64(tp);
     let false_pos = usize_to_f64(fp);
     let false_neg = usize_to_f64(fn_count);
-    let precision = if tp + fp == 0 {
+    let precision = if tp.saturating_add(fp) == 0 {
         if no_golden { 1.0 } else { 0.0 }
     } else {
         hits / (hits + false_pos)
     };
-    let recall = if tp + fn_count == 0 {
+    let recall = if tp.saturating_add(fn_count) == 0 {
         1.0
     } else {
         hits / (hits + false_neg)
@@ -1559,7 +1559,10 @@ fn usize_to_f64(v: usize) -> f64 {
     f64::from(u32::try_from(v).unwrap_or(u32::MAX))
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "trial and token counts are converted to f64 for summary averages"
+)]
 const fn u64_to_f64(v: u64) -> f64 {
     v as f64
 }

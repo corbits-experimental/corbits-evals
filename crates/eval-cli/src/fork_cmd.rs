@@ -10,9 +10,10 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 use eval_core::keys::{ContentHash, RunId, StepSeq, sha256_parts};
 use eval_core::protocol::{
-    BlobStore, Cause, Command, Director, DirectorError, InferenceContentPart, InferenceFailureKind,
-    InferenceMessage, InferenceParams, InferenceRequest, InferenceRole, LogEntry, LogEvent,
-    LogStore, ModelOutcome, RunFinishStatus, RunLog, RunPhase, RunState, reduce, replay,
+    BlobStore as _, Cause, Command, Director, DirectorError, InferenceContentPart,
+    InferenceFailureKind, InferenceMessage, InferenceParams, InferenceRequest, InferenceRole,
+    LogEntry, LogEvent, LogStore as _, ModelOutcome, RunFinishStatus, RunLog, RunPhase, RunState,
+    reduce, replay,
 };
 use eval_core::waterfall::{
     DEFAULT_HORIZON_CAP, ForkMode, ForkSpec, Override, PrefixReplayProof, RunDiff, TurnDiffOp,
@@ -259,7 +260,7 @@ pub(crate) async fn run(args: &ForkArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         print_human_fork(&output);
     }
@@ -365,7 +366,10 @@ pub(crate) async fn execute_single_fork(req: &ForkRequest) -> Result<(ForkOutput
     Ok((output, primary_fork_log))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fork repeat orchestration passes borrowed store, proof, and client handles"
+)]
 async fn run_all_repeats(
     store: &mut FsLogStore,
     blobs: &mut FsBlobStore,
@@ -692,7 +696,7 @@ fn build_live_request(entries: &[LogEntry], overrides: &[Override]) -> Inference
             });
 
     let mut base_req = if let Some((idx, mut req)) = last_model_call {
-        for entry in entries.get(idx + 1..).unwrap_or_default() {
+        for entry in entries.get(idx.saturating_add(1)..).unwrap_or_default() {
             match &entry.event {
                 LogEvent::ModelReplied {
                     outcome: ModelOutcome::Ok { response },
@@ -913,7 +917,7 @@ fn repeat_run_id(primary: &RunId, rep_idx: u32) -> Result<RunId, String> {
     if rep_idx == 0 {
         Ok(primary.clone())
     } else {
-        RunId::new(format!("{primary}-r{}", rep_idx + 1)).map_err(|e| e.to_string())
+        RunId::new(format!("{primary}-r{}", rep_idx.saturating_add(1))).map_err(|e| e.to_string())
     }
 }
 
@@ -1032,23 +1036,23 @@ fn parse_turn_spec(
 }
 
 fn print_human_fork(out: &ForkOutput) {
-    println!(
+    crate::output::write_stdout_line(&format!(
         "Waterfall Fork: {} -> {} (after step {}, mode={:?}, provider={})",
         out.parent_run, out.fork_run, out.fork_after_step, out.mode, out.provider
-    );
-    println!(
+    ));
+    crate::output::write_stdout_line(&format!(
         "Prefix Replay : VERIFIED (state_hash={}, rewrites={}, projected_end={:?}, horizon={})",
         out.prefix_state_hash,
         out.projected_rewrites,
         out.projected_prefix_end_seq,
         out.max_step_horizon
-    );
-    println!(
+    ));
+    crate::output::write_stdout_line(&format!(
         "Repeats       : {} persisted (consistent={})",
         out.repeat_outcomes.len(),
         out.repeats_consistent
-    );
-    println!(
+    ));
+    crate::output::write_stdout_line(&format!(
         "Milestone Diff: verdict {:?} -> {:?} (changed={}) | tokens in={:+} out={:+} cached={:+} | cost={:+}us",
         out.diff.milestone.base_verdict,
         out.diff.milestone.fork_verdict,
@@ -1057,7 +1061,7 @@ fn print_human_fork(out: &ForkOutput) {
         out.diff.milestone.output_token_delta,
         out.diff.milestone.cached_input_token_delta,
         out.diff.milestone.cost_micros_delta
-    );
+    ));
     let deletes = out
         .diff
         .suffix
@@ -1079,10 +1083,10 @@ fn print_human_fork(out: &ForkOutput) {
         .iter()
         .filter(|op| matches!(op, TurnDiffOp::Equal { .. }))
         .count();
-    println!(
+    crate::output::write_stdout_line(&format!(
         "Suffix Diff   : first_divergence={:?} | equal={} delete={} insert={}",
         out.diff.suffix.first_divergence, equals, deletes, inserts
-    );
+    ));
 }
 
 #[cfg(test)]

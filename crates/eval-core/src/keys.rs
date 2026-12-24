@@ -3,7 +3,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 /// Errors returned when validating identifiers or content hashes.
@@ -244,13 +244,13 @@ impl fmt::Display for ContentHash {
 impl SetupHash {
     /// Wraps a content hash as a setup hash.
     #[must_use]
-    pub fn new(hash: ContentHash) -> Self {
+    pub const fn new(hash: ContentHash) -> Self {
         Self(hash)
     }
 
     /// Returns the underlying content hash.
     #[must_use]
-    pub fn as_content_hash(&self) -> &ContentHash {
+    pub const fn as_content_hash(&self) -> &ContentHash {
         &self.0
     }
 

@@ -34,8 +34,8 @@ pub fn parse_iso8601_ms(input: &str) -> Result<i64, TimeError> {
     let days = days_from_civil(year, month, day);
     let local_secs = days
         .checked_mul(SECONDS_PER_DAY)
-        .and_then(|s| s.checked_add(i64::from(hour) * SECONDS_PER_HOUR))
-        .and_then(|s| s.checked_add(i64::from(minute) * SECONDS_PER_MINUTE))
+        .and_then(|s| s.checked_add(i64::from(hour).saturating_mul(SECONDS_PER_HOUR)))
+        .and_then(|s| s.checked_add(i64::from(minute).saturating_mul(SECONDS_PER_MINUTE)))
         .and_then(|s| s.checked_add(i64::from(second)))
         .ok_or_else(|| TimeError::InvalidIso8601(input.to_owned()))?;
     let utc_secs = local_secs
@@ -128,7 +128,11 @@ fn parse_tz_offset(tz: &str, raw: &str) -> Result<i64, TimeError> {
     if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
         return Err(TimeError::InvalidIso8601(raw.to_owned()));
     }
-    Ok(sign * (hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE))
+    Ok(sign.saturating_mul(
+        hours
+            .saturating_mul(SECONDS_PER_HOUR)
+            .saturating_add(minutes.saturating_mul(SECONDS_PER_MINUTE)),
+    ))
 }
 
 fn parse_time(core: &str, raw: &str) -> Result<(u32, u32, u32, u32), TimeError> {
@@ -197,26 +201,50 @@ const fn days_in_month(year: i64, month: u32) -> u32 {
 const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let m = month as i64;
     let d = day as i64;
-    let y = if m <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let y = if m <= 2 { year.saturating_sub(1) } else { year };
+    let era = if y >= 0 { y } else { y.saturating_sub(399) } / 400;
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let m_shifted = m.saturating_add(if m > 2 { -3 } else { 9 });
+    let doy = (153_i64.saturating_mul(m_shifted).saturating_add(2) / 5)
+        .saturating_add(d)
+        .saturating_sub(1);
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe / 4)
+        .saturating_sub(yoe / 100)
+        .saturating_add(doy);
+    era.saturating_mul(146_097)
+        .saturating_add(doe)
+        .saturating_sub(719_468)
 }
 
 /// Howard Hinnant's days-to-civil algorithm (inverse of [`days_from_civil`]).
 const fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let z = days.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z.saturating_sub(146_096) } / 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let yoe = doe
+        .saturating_sub(doe / 1_460)
+        .saturating_add(doe / 36_524)
+        .saturating_sub(doe / 146_096)
+        / 365;
+    let y = yoe.saturating_add(era.saturating_mul(400));
+    let doy = doe.saturating_sub(
+        365_i64
+            .saturating_mul(yoe)
+            .saturating_add(yoe / 4)
+            .saturating_sub(yoe / 100),
+    );
+    let mp = 5_i64.saturating_mul(doy).saturating_add(2) / 153;
+    let d = doy
+        .saturating_sub(153_i64.saturating_mul(mp).saturating_add(2) / 5)
+        .saturating_add(1);
+    let m = mp.saturating_add(if mp < 10 { 3 } else { -9 });
+    let year = if m <= 2 { y.saturating_add(1) } else { y };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "civil calendar month is in 1..=12 and day is in 1..=31"
+    )]
     (year, m as u32, d as u32)
 }

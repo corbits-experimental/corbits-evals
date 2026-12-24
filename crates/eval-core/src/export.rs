@@ -1,9 +1,11 @@
-//! Static portable eval manifest compilation and pure-Rust RFC 4648 base64url
-//! `ceval1_` token encoding/decoding with a strict 1 MiB cap, 4-byte SHA-256
-//! checksum verification, and deterministic `protocol::replay` state-hash proof.
+//! Static portable eval manifest compilation and `ceval1_` token encoding.
+//!
+//! Uses pure-Rust RFC 4648 base64url encoding with a strict 1 MiB cap, 4-byte
+//! SHA-256 checksum verification, and deterministic `protocol::replay`
+//! state-hash proof.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::keys::{CaseId, ContentHash, KeyError, RunId, canonicalize_json};
@@ -264,7 +266,7 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, ExportError> {
             "invalid base64url length (mod 4 == 1)".to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3) + 2);
+    let mut out = Vec::with_capacity((bytes.len() / 4).saturating_mul(3).saturating_add(2));
     for chunk in bytes.chunks(4) {
         let mut vals = [0u8; 4];
         for (idx, &ch) in chunk.iter().enumerate() {
@@ -319,9 +321,9 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, ExportError> {
 
 const fn decode_b64_byte(b: u8) -> Option<u8> {
     match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'A'..=b'Z' => Some(b.saturating_sub(b'A')),
+        b'a'..=b'z' => Some(b.saturating_sub(b'a').saturating_add(26)),
+        b'0'..=b'9' => Some(b.saturating_sub(b'0').saturating_add(52)),
         b'-' => Some(62),
         b'_' => Some(63),
         _ => None,

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eval_core::grade::TrialStatus;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 /// Errors raised while running a subject subprocess.

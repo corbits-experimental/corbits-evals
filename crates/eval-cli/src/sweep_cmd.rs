@@ -206,7 +206,7 @@ pub(crate) async fn run(args: &SweepArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         print_human_sweep(&out);
     }
@@ -320,8 +320,9 @@ fn print_human_sweep(out: &SweepOutput) {
         table_rows,
         &[6],
     );
-    println!(
-        "{}",
-        crate::output::render_card("Sweep Summary", &summary, &[table])
-    );
+    crate::output::write_stdout_line(&crate::output::render_card(
+        "Sweep Summary",
+        &summary,
+        &[table],
+    ));
 }

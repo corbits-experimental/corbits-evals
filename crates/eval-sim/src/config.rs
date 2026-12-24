@@ -1,6 +1,8 @@
-//! `vercel-labs/emulate`-compatible YAML and JSON configuration loader supporting
-//! both flat (`tokens` + `github`) and structured (`services.github`) layouts,
-//! default tokens, and declarative issues, pulls, comments, reviews, and real patches.
+//! `vercel-labs/emulate`-compatible YAML and JSON configuration loader.
+//!
+//! Supports both flat (`tokens` + `github`) and structured (`services.github`)
+//! layouts, default tokens, and declarative issues, pulls, comments, reviews,
+//! and real patches.
 
 use std::collections::BTreeMap;
 

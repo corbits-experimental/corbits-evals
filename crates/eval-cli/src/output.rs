@@ -1,6 +1,6 @@
 //! Terminal and machine-readable output helpers backed by `squelch`.
 
-use std::io::{self, IsTerminal as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
 use squelch::style::{
@@ -36,6 +36,16 @@ fn stderr_color() -> bool {
     io::stderr().is_terminal() && should_color(None)
 }
 
+/// Writes a single line to stdout, ignoring broken-pipe write errors.
+pub(crate) fn write_stdout_line(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
+/// Writes a single line to stderr, ignoring write errors.
+pub(crate) fn write_stderr_line(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 /// Renders a CLI error to stderr using `squelch`: JSON when `--json` is active,
 /// a styled `squelch` card on interactive TTYs, or compact TOON when piped.
 pub(crate) fn emit_error(message: &str, json: bool) -> ExitCode {
@@ -48,7 +58,7 @@ pub(crate) fn emit_error(message: &str, json: bool) -> ExitCode {
         return Squelch::with_tty(&args, false).emit_error(&err);
     }
     if io::stderr().is_terminal() {
-        eprint!("{}", err.render_human_styled(stderr_color()));
+        let _ = write!(io::stderr(), "{}", err.render_human_styled(stderr_color()));
         return ExitCode::from(err.exit_code);
     }
     Squelch::with_tty(&SquelchArgs::default(), false).emit_error(&err)

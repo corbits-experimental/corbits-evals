@@ -1,9 +1,11 @@
-//! Layer-3 pluggable filesystem `FsLogStore` (append-only JSONL runs) and
-//! `FsBlobStore` (content-addressed immutable blobs) using atomic `.tmp` + rename writes
-//! and strict bounded reads. Zero external databases required.
+//! Layer-3 pluggable filesystem `FsLogStore` and `FsBlobStore`.
+//!
+//! Stores append-only JSONL runs and content-addressed immutable blobs using
+//! atomic `.tmp` + rename writes and strict bounded reads with zero external
+//! databases required.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -367,7 +369,11 @@ pub fn read_jsonl_bounded(
         let line = line_res.map_err(|err| {
             PortError::Backend(format!("failed to read {}: {err}", path.display()))
         })?;
-        bytes_seen = bytes_seen.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX) + 1);
+        bytes_seen = bytes_seen.saturating_add(
+            u64::try_from(line.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        );
         if bytes_seen > max_bytes.saturating_add(1) {
             return Err(PortError::InvalidData(format!(
                 "log file {} exceeded byte bound {max_bytes}",
@@ -388,7 +394,7 @@ pub fn read_jsonl_bounded(
             PortError::InvalidData(format!(
                 "invalid JSONL entry at {}:{}: {err}",
                 path.display(),
-                line_idx + 1
+                line_idx.saturating_add(1)
             ))
         })?;
         entries.push(parsed);

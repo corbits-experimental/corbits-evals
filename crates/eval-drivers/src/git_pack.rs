@@ -8,7 +8,7 @@ use std::time::Duration;
 use eval_core::keys::sha256_bytes;
 use eval_sim::config::PullFileSeed;
 use thiserror::Error;
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
 use crate::store::acquire_advisory_lock;
@@ -394,7 +394,7 @@ async fn ensure_cache_dir_secure(cache_dir: &Path) -> Result<(), GitPackError> {
         .map_err(|err| GitPackError::Io(err.to_string()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt as _;
         tokio::fs::set_permissions(cache_dir, std::fs::Permissions::from_mode(0o700))
             .await
             .map_err(|err| GitPackError::Io(err.to_string()))?;

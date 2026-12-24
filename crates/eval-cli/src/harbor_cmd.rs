@@ -66,26 +66,26 @@ pub(crate) async fn run(args: ImportHarborArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
-        println!(
+        crate::output::write_stdout_line(&format!(
             "Imported Harbor task: {} ({})",
             output.imported.case_spec.case_id, output.imported.case_spec.title
-        );
-        println!(
+        ));
+        crate::output::write_stdout_line(&format!(
             "Digests             : toml={} instr={} verifier={}",
             short_hash(output.imported.toml_hash.as_str()),
             short_hash(output.imported.instruction_hash.as_str()),
             short_hash(output.imported.verifier_hash.as_str())
-        );
+        ));
         if let Some(path) = &output.out_path {
-            println!("Wrote CaseSpec      : {}", path.display());
+            crate::output::write_stdout_line(&format!("Wrote CaseSpec      : {}", path.display()));
         }
         if let Some(ver) = &output.verification {
-            println!(
+            crate::output::write_stdout_line(&format!(
                 "Verifier Result     : status={:?} passed={} reward={:?} source={:?} ({}ms)",
                 ver.status, ver.passed, ver.reward, ver.reward_source, ver.duration_ms
-            );
+            ));
         }
     }
 

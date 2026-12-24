@@ -75,11 +75,7 @@ impl GitHubSim {
         }
         let now = self.tick_iso();
         let id = self.alloc_id();
-        let completed_at = if payload.status == "completed" {
-            Some(now.clone())
-        } else {
-            None
-        };
+        let completed_at = (payload.status == "completed").then(|| now.clone());
         let Some(repo) = self.repos.get_mut(&key) else {
             return error_response(404, "Not Found");
         };

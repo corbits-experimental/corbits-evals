@@ -77,7 +77,7 @@ pub enum InferenceRole {
 }
 
 /// Structured content block in an [`InferenceMessage`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InferenceContentPart {
     Text {
@@ -98,14 +98,14 @@ pub enum InferenceContentPart {
 }
 
 /// Single conversation message exchanged over the `inference` port.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceMessage {
     pub role: InferenceRole,
     pub content: Vec<InferenceContentPart>,
 }
 
 /// Tool schema advertised in an [`InferenceRequest`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -172,7 +172,7 @@ pub enum StopReason {
 }
 
 /// Corbits Core unary `inference.complete` response shape.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferenceResponse {
     pub model: String,
     pub message: InferenceMessage,
@@ -210,7 +210,7 @@ pub struct InferenceFailure {
 }
 
 /// Tagged outcome recorded inside a `ModelReplied` log event.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ModelOutcome {
     Ok { response: InferenceResponse },
@@ -403,14 +403,14 @@ pub enum RunPhase {
 }
 
 /// In-flight tool call waiting for its matching `ToolReplied` event.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingToolCall {
     pub tool_name: String,
     pub arguments: serde_json::Value,
 }
 
 /// Normalized turn item retained inside [`RunState`] for replay and diffing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TranscriptItem {
     ModelCall {
@@ -620,7 +620,7 @@ const LOG_HASH_DOMAIN: &str = "corbits.eval.run_log.v1";
 
 impl InferenceParams {
     /// Merges any populated fields from `other` into `self`.
-    pub fn merge_from(&mut self, other: &Self) {
+    pub const fn merge_from(&mut self, other: &Self) {
         if let Some(temperature) = other.temperature {
             self.temperature = Some(temperature);
         }
@@ -647,7 +647,7 @@ impl InferenceParams {
 
 impl InferenceRequest {
     /// Applies any populated fields from [`InferenceParams`] onto this request.
-    pub fn apply_params(&mut self, params: &InferenceParams) {
+    pub const fn apply_params(&mut self, params: &InferenceParams) {
         if let Some(temperature) = params.temperature {
             self.temperature = Some(temperature);
         }
@@ -1128,7 +1128,10 @@ fn chain_step_hash(prev: &ContentHash, entry: &LogEntry) -> Result<ContentHash, 
     ]))
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a &T predicate"
+)]
 const fn is_false(value: &bool) -> bool {
     !*value
 }

@@ -246,7 +246,7 @@ impl Setup {
 impl ForkSpec {
     /// Constructs a [`ForkSpec`] with the standard `k + 50` horizon cap and one control repeat.
     #[must_use]
-    pub fn new(
+    pub const fn new(
         parent_run: RunId,
         fork_after_step: StepSeq,
         overrides: Vec<Override>,
@@ -455,7 +455,10 @@ impl SweepPlan {
     /// Returns [`WaterfallError::InvalidSweep`] if the requested cell vector exceeds
     /// addressable memory or cannot be allocated in available memory.
     pub fn expand(&self) -> Result<Vec<SweepCell>, WaterfallError> {
-        let max_alloc_cells = isize::MAX.unsigned_abs() / std::mem::size_of::<SweepCell>();
+        let max_alloc_cells = isize::MAX
+            .unsigned_abs()
+            .checked_div(size_of::<SweepCell>())
+            .unwrap_or(0);
         if self.total_cells > max_alloc_cells {
             return Err(WaterfallError::InvalidSweep {
                 reason: format!(
@@ -502,14 +505,14 @@ impl Iterator for SweepCellIter<'_> {
             repeat_idx: self.repeat_idx,
             overrides: overrides.clone(),
         };
-        self.remaining -= 1;
+        self.remaining = self.remaining.saturating_sub(1);
         self.repeat_idx = self.repeat_idx.saturating_add(1);
         if self.repeat_idx >= self.plan.repeats {
             self.repeat_idx = 0;
-            self.setup_idx += 1;
+            self.setup_idx = self.setup_idx.saturating_add(1);
             if self.setup_idx >= self.plan.setups.len() {
                 self.setup_idx = 0;
-                self.run_idx += 1;
+                self.run_idx = self.run_idx.saturating_add(1);
             }
         }
         Some(cell)
@@ -709,8 +712,10 @@ fn build_sweep_setups(
     axis: &SweepAxis,
     setup_count: usize,
 ) -> Result<Vec<(String, Vec<Override>)>, WaterfallError> {
-    let max_alloc_setups =
-        isize::MAX.unsigned_abs() / std::mem::size_of::<(String, Vec<Override>)>();
+    let max_alloc_setups = isize::MAX
+        .unsigned_abs()
+        .checked_div(size_of::<(String, Vec<Override>)>())
+        .unwrap_or(0);
     if setup_count > max_alloc_setups {
         return Err(WaterfallError::InvalidSweep {
             reason: format!(
@@ -973,14 +978,11 @@ pub fn diff_runs(
         fork_mode: fork_state.fork_mode,
         prefix_rewritten: fork_state.prefix_rewritten,
         projected_prefix_end_seq: fork_state.projected_prefix_end_seq.or(fork_cut),
-        overrides: fork_state.overrides.clone(),
+        overrides: fork_state.overrides,
     };
 
     Ok(RunDiff {
-        base_run_id: base_state
-            .run_id
-            .clone()
-            .or_else(|| Some(base.run_id.clone())),
+        base_run_id: base_state.run_id.or_else(|| Some(base.run_id.clone())),
         fork_lineage,
         milestone,
         suffix: SuffixTurnDiff {
@@ -1000,17 +1002,25 @@ pub fn diff_turn_signatures(base: &[TurnSignature], fork: &[TurnSignature]) -> V
 
     for i in (0..n).rev() {
         for j in (0..m).rev() {
+            let next_i = i.saturating_add(1);
+            let next_j = j.saturating_add(1);
             let best = if base.get(i) == fork.get(j) {
-                dp.get((i + 1) * cols + (j + 1))
+                dp.get(next_i.saturating_mul(cols).saturating_add(next_j))
                     .copied()
                     .unwrap_or(0)
                     .saturating_add(1)
             } else {
-                let down = dp.get((i + 1) * cols + j).copied().unwrap_or(0);
-                let right = dp.get(i * cols + (j + 1)).copied().unwrap_or(0);
+                let down = dp
+                    .get(next_i.saturating_mul(cols).saturating_add(j))
+                    .copied()
+                    .unwrap_or(0);
+                let right = dp
+                    .get(i.saturating_mul(cols).saturating_add(next_j))
+                    .copied()
+                    .unwrap_or(0);
                 down.max(right)
             };
-            if let Some(cell) = dp.get_mut(i * cols + j) {
+            if let Some(cell) = dp.get_mut(i.saturating_mul(cols).saturating_add(j)) {
                 *cell = best;
             }
         }
@@ -1026,39 +1036,45 @@ pub fn diff_turn_signatures(base: &[TurnSignature], fork: &[TurnSignature]) -> V
             ops.push(TurnDiffOp::Equal {
                 signature: b.clone(),
             });
-            i += 1;
-            j += 1;
+            i = i.saturating_add(1);
+            j = j.saturating_add(1);
             continue;
         }
-        let down = dp.get((i + 1) * cols + j).copied().unwrap_or(0);
-        let right = dp.get(i * cols + (j + 1)).copied().unwrap_or(0);
+        let down = dp
+            .get(i.saturating_add(1).saturating_mul(cols).saturating_add(j))
+            .copied()
+            .unwrap_or(0);
+        let right = dp
+            .get(i.saturating_mul(cols).saturating_add(j.saturating_add(1)))
+            .copied()
+            .unwrap_or(0);
         if down >= right {
             if let Some(b) = base.get(i) {
                 ops.push(TurnDiffOp::Delete {
                     signature: b.clone(),
                 });
             }
-            i += 1;
+            i = i.saturating_add(1);
         } else {
             if let Some(f) = fork.get(j) {
                 ops.push(TurnDiffOp::Insert {
                     signature: f.clone(),
                 });
             }
-            j += 1;
+            j = j.saturating_add(1);
         }
     }
     while let Some(b) = base.get(i) {
         ops.push(TurnDiffOp::Delete {
             signature: b.clone(),
         });
-        i += 1;
+        i = i.saturating_add(1);
     }
     while let Some(f) = fork.get(j) {
         ops.push(TurnDiffOp::Insert {
             signature: f.clone(),
         });
-        j += 1;
+        j = j.saturating_add(1);
     }
     ops
 }
@@ -2063,9 +2079,9 @@ fn event_to_turn_signature(event: &LogEvent) -> Result<Option<TurnSignature>, Wa
 
 fn saturating_diff_i64(after: u64, before: u64) -> i64 {
     if after >= before {
-        i64::try_from(after - before).unwrap_or(i64::MAX)
+        i64::try_from(after.saturating_sub(before)).unwrap_or(i64::MAX)
     } else {
-        let mag = i64::try_from(before - after).unwrap_or(i64::MAX);
+        let mag = i64::try_from(before.saturating_sub(after)).unwrap_or(i64::MAX);
         mag.saturating_neg()
     }
 }

@@ -1,6 +1,8 @@
-//! End-to-end Triage case scoring driver combining Gate 1 deterministic checks,
-//! deterministic overlap matching, and optional Gate 2 (`SystemOneClient`) ->
-//! Gate 3 (`InferenceClient` + `PairCache`) semantic finding matching.
+//! End-to-end Triage case scoring driver.
+//!
+//! Combines Gate 1 deterministic checks, deterministic overlap matching, and
+//! optional Gate 2 (`SystemOneClient`) -> Gate 3 (`InferenceClient` +
+//! `PairCache`) semantic finding matching.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -34,7 +36,7 @@ pub const MAX_SUITE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ASSERTION_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Generic subject JSON output payload for assertion scoring and resource telemetry.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GenericTrialPayload {
     pub output: Option<serde_json::Value>,
@@ -125,7 +127,7 @@ impl GenericTrialPayload {
 /// Returns `true` when a [`SuiteCase`] should be scored via deterministic generic assertions
 /// rather than Triage code-review finding matching.
 #[must_use]
-pub fn is_generic_case(case: &SuiteCase) -> bool {
+pub const fn is_generic_case(case: &SuiteCase) -> bool {
     !case.assertions.is_empty()
         || (case.golden_findings.is_empty()
             && !case.clean_pr
@@ -312,8 +314,9 @@ pub fn load_golden_findings(path: &Path) -> Result<Vec<GoldenFinding>, String> {
     })
 }
 
-/// Scores a [`TriageReport`] against a [`SuiteCase`] end-to-end:
-/// runs all Gate 1 checks, deterministic finding overlap matching, and optional
+/// Scores a [`TriageReport`] against a [`SuiteCase`] end-to-end.
+///
+/// Runs all Gate 1 checks, deterministic finding overlap matching, and optional
 /// Gate 2 (`SystemOneClient`) -> Gate 3 (`InferenceClient` + `PairCache`) semantic matching.
 ///
 /// # Errors

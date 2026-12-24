@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead as _, BufReader, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use eval_core::keys::{CaseId, RunId, SetupHash, StepSeq, sha256_bytes};
 use eval_core::protocol::{
     InferenceContentPart, InferenceMessage, InferenceRequest, InferenceResponse, InferenceRole,
-    InferenceUsage, LogEntry, LogEvent, LogStore, ModelOutcome, RunFinishStatus, StopReason,
+    InferenceUsage, LogEntry, LogEvent, LogStore as _, ModelOutcome, RunFinishStatus, StopReason,
     ToolSpec,
 };
 use eval_drivers::store::FsLogStore;
@@ -561,11 +561,16 @@ fn cli_mirror_and_harbor_scrubbed_secrets() -> TestResult {
     );
 
     let harbor_dir = dir.path().join("harbor-sec");
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "shell parameter expansion syntax in embedded verifier script"
+    )]
+    let scrub_script = "#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n \"${OPENAI_API_KEY:-}\" || -n \"${SUPER_SECRET_TOKEN:-}\" ]]; then\n  echo '0.0' > /logs/verifier/reward.txt\n  exit 1\nfi\necho '1.0' > /logs/verifier/reward.txt\n";
     create_harbor_task(
         &harbor_dir,
         "harbor/scrub-check",
         "Scrub Check",
-        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n \"${OPENAI_API_KEY:-}\" || -n \"${SUPER_SECRET_TOKEN:-}\" ]]; then\n  echo '0.0' > /logs/verifier/reward.txt\n  exit 1\nfi\necho '1.0' > /logs/verifier/reward.txt\n",
+        scrub_script,
     )?;
     let harbor_out = scrubbed_cmd()
         .env("OPENAI_API_KEY", "sk-secret-must-not-leak")
@@ -730,7 +735,7 @@ fn run_json_cli(args: &[&str]) -> Result<Value, Box<dyn std::error::Error>> {
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-fn sample_e2e_otlp_trace() -> &'static str {
+const fn sample_e2e_otlp_trace() -> &'static str {
     r#"{
       "resourceSpans": [{
         "scopeSpans": [{

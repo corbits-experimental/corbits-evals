@@ -49,7 +49,7 @@ pub(crate) fn run(args: &CaptureArgs) -> Result<(), String> {
     if let Some(out_path) = &args.out {
         atomic_write_file(out_path, rendered.as_bytes()).map_err(|e| e.to_string())?;
         if args.json {
-            println!("{rendered}");
+            crate::output::write_stdout_line(&rendered);
         } else {
             let rows = vec![
                 ("Case ID", case.id.as_str().to_owned()),
@@ -58,14 +58,15 @@ pub(crate) fn run(args: &CaptureArgs) -> Result<(), String> {
                 ("Tags", case.tags.join(", ")),
                 ("Output", out_path.display().to_string()),
             ];
-            println!(
-                "{}",
-                crate::output::render_card("Captured Case", &rows, &[])
-            );
+            crate::output::write_stdout_line(&crate::output::render_card(
+                "Captured Case",
+                &rows,
+                &[],
+            ));
         }
         return Ok(());
     }
 
-    println!("{rendered}");
+    crate::output::write_stdout_line(&rendered);
     Ok(())
 }

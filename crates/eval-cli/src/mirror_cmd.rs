@@ -72,7 +72,7 @@ pub(crate) fn run(args: &MirrorArgs) -> Result<(), String> {
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         print_human_plan(&plan);
     }
@@ -85,18 +85,18 @@ fn print_human_plan(plan: &MirrorPlan) {
     } else {
         "APPLY-READY"
     };
-    println!(
+    crate::output::write_stdout_line(&format!(
         "Mirror Plan   : {mode} -> sandbox org '{}'",
         plan.sandbox_org
-    );
-    println!(
+    ));
+    crate::output::write_stdout_line(&format!(
         "Totals        : {} repos | {} items remapped (#1..#M) | {} @mentions neutralized",
         plan.repos.len(),
         plan.total_items_remapped,
         plan.total_mentions_neutralized
-    );
+    ));
     for repo in &plan.repos {
-        println!(
+        crate::output::write_stdout_line(&format!(
             "  - {} -> {} (private={}, actions={}, remapped={}, mentions={})",
             repo.source_repo,
             repo.target_repo,
@@ -104,6 +104,6 @@ fn print_human_plan(plan: &MirrorPlan) {
             repo.actions_enabled,
             repo.number_remap.len(),
             repo.neutralized_mentions
-        );
+        ));
     }
 }

@@ -244,7 +244,7 @@ impl BlendStrategy for WeightedAverage {
                 let mut weighted = 0.0_f64;
                 for (metric, &weight) in &self.weights {
                     let val = metric_value(input, metric)?;
-                    weighted += weight * val;
+                    weighted = weight.mul_add(val, weighted);
                 }
                 (weighted / total_abs_weight, Vec::new())
             } else {
@@ -621,7 +621,10 @@ fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
     a.total_cmp(&b)
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "metric counts and totals are converted to f64 for blended scoring"
+)]
 const fn u64_to_f64(value: u64) -> f64 {
     value as f64
 }

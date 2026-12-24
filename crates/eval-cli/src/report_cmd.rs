@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use clap::Args;
 use eval_core::grade::TriageVerdict;
 use eval_core::keys::{RunId, StepSeq};
-use eval_core::protocol::{LogEntry, LogEvent, LogStore, RunLog, RunState, replay};
+use eval_core::protocol::{LogEntry, LogEvent, LogStore as _, RunLog, RunState, replay};
 use eval_core::suite::{CaseTrialResult, SuiteCaseSummary, SuiteRunResult};
 use eval_core::waterfall::{ForkMode, RunDiff, TurnDiffOp, diff_runs};
 use eval_drivers::inference::load_image_data_url;
@@ -129,11 +129,11 @@ pub(crate) fn run(args: &ReportArgs) -> Result<(), String> {
         let cand_dir = suite_parent_dir(cand_path);
         let html = render_suite_ab_html(&base_suite, &cand_suite, &base_dir, &cand_dir);
         atomic_write_file(&args.out, html.as_bytes()).map_err(|e| e.to_string())?;
-        println!(
+        crate::output::write_stdout_line(&format!(
             "Wrote offline suite A/B diff report: {} ({} bytes)",
             args.out.display(),
             html.len()
-        );
+        ));
         return Ok(());
     }
     if has_suite {
@@ -156,11 +156,11 @@ pub(crate) fn run(args: &ReportArgs) -> Result<(), String> {
 
     let html = render_offline_html(&base_log, &fork_log, &base_state, &fork_state, &diff);
     atomic_write_file(&args.out, html.as_bytes()).map_err(|e| e.to_string())?;
-    println!(
+    crate::output::write_stdout_line(&format!(
         "Wrote offline waterfall report: {} ({} bytes)",
         args.out.display(),
         html.len()
-    );
+    ));
     Ok(())
 }
 
@@ -401,13 +401,15 @@ fn render_waterfall_svg(
     let base_cut = base_step.map(StepSeq::value);
     let fork_cut = fork_step.map(StepSeq::value);
     for (idx, entry) in base_entries.iter().enumerate() {
-        let x = 84 + idx * step_w;
+        let x = 84_usize.saturating_add(idx.saturating_mul(step_w));
         let is_prefix = base_cut.is_some_and(|cut| entry.seq.value() <= cut);
         let fill = if is_prefix { "#1d1d1f" } else { "#ffffff" };
         let text_fill = if is_prefix { "#ffffff" } else { "#1d1d1f" };
         let label = short_event_label(&entry.event);
         if idx > 0 {
-            let prev_x = 84 + (idx - 1) * step_w + 72;
+            let prev_x = 84_usize
+                .saturating_add(idx.saturating_sub(1).saturating_mul(step_w))
+                .saturating_add(72);
             let _ = write!(
                 svg,
                 r##"<line x1="{prev_x}" y1="44" x2="{x}" y2="44" stroke="#8e8e93" stroke-width="1.5"/>"##
@@ -420,20 +422,22 @@ fn render_waterfall_svg(
         let _ = write!(
             svg,
             r#"<text x="{}" y="48" text-anchor="middle" fill="{text_fill}" font-size="10" font-family="SF Mono, monospace">{}:{}</text>"#,
-            x + 36,
+            x.saturating_add(36),
             entry.seq.value(),
             escape_html(label)
         );
     }
 
     for (idx, entry) in fork_entries.iter().enumerate() {
-        let x = 84 + idx * step_w;
+        let x = 84_usize.saturating_add(idx.saturating_mul(step_w));
         let is_prefix = fork_cut.is_some_and(|cut| entry.seq.value() <= cut);
         let fill = if is_prefix { "#e5e5ea" } else { "#eefaf0" };
         let stroke = if is_prefix { "#8e8e93" } else { "#166534" };
         let label = short_event_label(&entry.event);
         if idx > 0 {
-            let prev_x = 84 + (idx - 1) * step_w + 72;
+            let prev_x = 84_usize
+                .saturating_add(idx.saturating_sub(1).saturating_mul(step_w))
+                .saturating_add(72);
             let _ = write!(
                 svg,
                 r#"<line x1="{prev_x}" y1="124" x2="{x}" y2="124" stroke="{stroke}" stroke-width="1.5"/>"#
@@ -443,7 +447,9 @@ fn render_waterfall_svg(
             && entry.seq.value() == cut.saturating_add(1)
             && idx > 0
         {
-            let branch_x = 84 + (idx - 1) * step_w + 36;
+            let branch_x = 84_usize
+                .saturating_add(idx.saturating_sub(1).saturating_mul(step_w))
+                .saturating_add(36);
             let _ = write!(
                 svg,
                 r##"<path d="M {branch_x} 62 L {branch_x} 94 L {x} 124" fill="none" stroke="#166534" stroke-width="1.8" stroke-dasharray="4 3"/>"##
@@ -456,7 +462,7 @@ fn render_waterfall_svg(
         let _ = write!(
             svg,
             r##"<text x="{}" y="128" text-anchor="middle" fill="#1d1d1f" font-size="10" font-family="SF Mono, monospace">{}:{}</text>"##,
-            x + 36,
+            x.saturating_add(36),
             entry.seq.value(),
             escape_html(label)
         );
@@ -530,8 +536,7 @@ fn render_suite_ab_kpi_cards(
     let tok_delta = ca.mean_total_tokens - ba.mean_total_tokens;
     let tool_delta = ca.mean_tool_calls - ba.mean_tool_calls;
     let refused_delta = signed_delta(ba.total_refused_tool_calls, ca.total_refused_tool_calls);
-    let nc_delta = i64::try_from(ca.non_completed_trials).unwrap_or(i64::MAX)
-        - i64::try_from(ba.non_completed_trials).unwrap_or(i64::MAX);
+    let nc_delta = signed_delta(ba.non_completed_trials, ca.non_completed_trials);
 
     let pass_at_k_card = format_opt_metric_card("pass@k", ba.mean_pass_at_k, ca.mean_pass_at_k);
     let pass_pow_k_card = format_opt_metric_card("pass^k", ba.mean_pass_pow_k, ca.mean_pass_pow_k);
@@ -890,7 +895,9 @@ fn render_artifact_column(heading: &str, images: &[(String, String)]) -> String 
 }
 
 fn signed_delta(base: usize, cand: usize) -> i64 {
-    i64::try_from(cand).unwrap_or(i64::MAX) - i64::try_from(base).unwrap_or(i64::MAX)
+    i64::try_from(cand)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(base).unwrap_or(i64::MAX))
 }
 
 const fn format_verdict(v: Option<TriageVerdict>) -> &'static str {

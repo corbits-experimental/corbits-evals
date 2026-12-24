@@ -24,9 +24,9 @@ use eval_core::label::{LabelRule, default_label_rules, label_run};
 use eval_core::otel::{IngestOptions, TraceFormat, ingest_trace};
 use eval_core::protocol::{
     CheckRecord, InferenceContentPart, InferenceMessage, InferenceParams, InferenceRequest,
-    InferenceResponse, InferenceRole, InferenceUsage, LogEntry, LogEvent, LogStore, MemoryLogStore,
-    ModelOutcome, ReduceError, RunFinishStatus, RunLog, RunPhase, StopReason, SystemOneBand,
-    SystemOneDecision, ToolSpec, classify_system_one, replay,
+    InferenceResponse, InferenceRole, InferenceUsage, LogEntry, LogEvent, LogStore as _,
+    MemoryLogStore, ModelOutcome, ReduceError, RunFinishStatus, RunLog, RunPhase, StopReason,
+    SystemOneBand, SystemOneDecision, ToolSpec, classify_system_one, replay,
 };
 use eval_core::waterfall::{
     ForkMode, ForkSpec, Override, Setup, SweepAxis, SweepPlan, TurnDiffOp, WaterfallError,
@@ -84,7 +84,7 @@ fn sample_model_pair(tool_name: &str, cost_micros: u64) -> (InferenceRequest, In
     (req, resp)
 }
 
-fn entry(seq: u64, event: LogEvent) -> LogEntry {
+const fn entry(seq: u64, event: LogEvent) -> LogEntry {
     LogEntry {
         seq: StepSeq::new(seq),
         event,

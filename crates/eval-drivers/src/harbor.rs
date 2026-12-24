@@ -1,6 +1,8 @@
-//! 1-command Harbor task directory importer (`instruction.md` + `task.toml` + `tests/test.sh`
-//! -> Corbits Eval [`CaseSpec`]) and local verifier executor capturing `reward.txt` or
-//! `reward.json` inside an isolated temporary sandbox directory with scrubbed host env.
+//! 1-command Harbor task directory importer and local verifier executor.
+//!
+//! Converts `instruction.md`, `task.toml`, and `tests/test.sh` into a Corbits
+//! Eval [`CaseSpec`], and runs the verifier inside an isolated temporary
+//! sandbox directory with a scrubbed host environment.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -129,9 +131,11 @@ pub fn import_harbor_dir(task_dir: &Path) -> Result<ImportedHarborTask, HarborDr
     })
 }
 
-/// Runs the imported Harbor verifier (`tests/test.sh`) inside an isolated [`tempfile::TempDir`]
-/// with a scrubbed host environment allowlist (`PATH`, `HOME`, `TMPDIR`, `VERIFIER_LOGS_DIR`,
-/// plus task `verifier_env`), respecting the script shebang (`bash` vs `sh`).
+/// Runs the imported Harbor verifier (`tests/test.sh`) in an isolated sandbox.
+///
+/// Uses a [`tempfile::TempDir`] with a scrubbed host environment allowlist
+/// (`PATH`, `HOME`, `TMPDIR`, `VERIFIER_LOGS_DIR`, plus task `verifier_env`),
+/// respecting the script shebang (`bash` vs `sh`).
 ///
 /// # Errors
 /// Returns [`HarborDriverError`] if sandbox setup or script execution fails.

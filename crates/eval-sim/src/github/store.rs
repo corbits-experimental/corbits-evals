@@ -331,11 +331,7 @@ impl GitHubSim {
         let key = self.ensure_repo(&owner, &name);
         let id = self.alloc_id();
         let started_at = self.tick_iso();
-        let completed_at = if seed.status == "completed" {
-            Some(started_at.clone())
-        } else {
-            None
-        };
+        let completed_at = (seed.status == "completed").then(|| started_at.clone());
         if let Some(repo) = self.repos.get_mut(&key) {
             repo.check_runs.insert(
                 id,

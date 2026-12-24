@@ -9,7 +9,7 @@ use eval_core::grade::{TriageVerdict, TrialStatus, check_clean_pr, check_verdict
 use eval_core::keys::{CaseId, ContentHash, RunId};
 use eval_core::protocol::{
     InferenceContentPart, InferenceFailureKind, InferenceMessage, InferenceRequest, InferenceRole,
-    LogStore, RunPhase, SystemOneBand, SystemOneQuestion, replay,
+    LogStore as _, RunPhase, SystemOneBand, SystemOneQuestion, replay,
 };
 use eval_core::suite::{CaseTrialResult, SuiteCase};
 use eval_drivers::inference::{InferenceClient, ProviderConfig, ProviderKind};
@@ -300,25 +300,25 @@ async fn score_judge_pairs(path: &Path, args: &ScoreArgs) -> Result<(), String> 
         )
         .await?;
         if outcome.gate == "system_one" {
-            summary.gate2_resolved += 1;
+            summary.gate2_resolved = summary.gate2_resolved.saturating_add(1);
         } else if outcome.gate == "inference" {
-            summary.gate3_resolved += 1;
+            summary.gate3_resolved = summary.gate3_resolved.saturating_add(1);
         }
         if outcome.from_cache {
-            summary.cache_hits += 1;
+            summary.cache_hits = summary.cache_hits.saturating_add(1);
         }
         if outcome.matched == Some(true) {
-            summary.matched += 1;
+            summary.matched = summary.matched.saturating_add(1);
         }
         if !outcome.status.is_completed() {
-            summary.non_completed += 1;
+            summary.non_completed = summary.non_completed.saturating_add(1);
         }
         summary.results.push(outcome);
     }
 
     if args.json {
         let rendered = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-        println!("{rendered}");
+        crate::output::write_stdout_line(&rendered);
     } else {
         let gate_badge = if summary.non_completed == 0 {
             crate::output::render_badge_pass("PASS")
@@ -351,7 +351,7 @@ async fn score_judge_pairs(path: &Path, args: &ScoreArgs) -> Result<(), String> 
             ),
             ("Incomplete", summary.non_completed.to_string()),
         ];
-        println!("{}", crate::output::render_card("Pair Scoring", &rows, &[]));
+        crate::output::write_stdout_line(&crate::output::render_card("Pair Scoring", &rows, &[]));
     }
     if summary.non_completed > 0 {
         return Err(format!(
@@ -438,16 +438,12 @@ async fn score_triage_case_cli(report_path: &Path, args: &ScoreArgs) -> Result<(
     )?;
     let judge_model = args.judge_model.as_deref().unwrap_or(DEFAULT_JUDGE_MODEL);
     let cache = args.judge_cache.as_ref().map(PairCache::open);
-    let judge_cfg = if sys1.is_some() || judge_client.is_some() {
-        Some(JudgeConfig {
-            system_one: sys1.as_ref(),
-            inference: judge_client.as_ref(),
-            judge_model,
-            pair_cache: cache.as_ref(),
-        })
-    } else {
-        None
-    };
+    let judge_cfg = (sys1.is_some() || judge_client.is_some()).then_some(JudgeConfig {
+        system_one: sys1.as_ref(),
+        inference: judge_client.as_ref(),
+        judge_model,
+        pair_cache: cache.as_ref(),
+    });
 
     let result = score_triage_case(ScoreTriageCaseParams {
         case: &case,
@@ -483,7 +479,7 @@ async fn score_triage_case_cli(report_path: &Path, args: &ScoreArgs) -> Result<(
 fn print_case_trial_result(result: &CaseTrialResult, as_json: bool) -> Result<(), String> {
     if as_json {
         let out = serde_json::to_string_pretty(result).map_err(|e| e.to_string())?;
-        println!("{out}");
+        crate::output::write_stdout_line(&out);
         return Ok(());
     }
     let gate1_ok = result.status.is_completed() && result.checks.iter().all(|c| c.passed);
@@ -537,10 +533,11 @@ fn print_case_trial_result(result: &CaseTrialResult, as_json: bool) -> Result<()
             &[],
         ));
     }
-    println!(
-        "{}",
-        crate::output::render_card("Triage Case Score", &rows, &blocks)
-    );
+    crate::output::write_stdout_line(&crate::output::render_card(
+        "Triage Case Score",
+        &rows,
+        &blocks,
+    ));
     Ok(())
 }
 
@@ -808,10 +805,10 @@ fn looks_like_martian_map(evals: &MartianEvaluationsMap) -> bool {
 fn print_martian_reports(reports: &[MartianToolScoreReport], as_json: bool) -> Result<(), String> {
     if as_json {
         let out = serde_json::to_string_pretty(reports).map_err(|e| e.to_string())?;
-        println!("{out}");
+        crate::output::write_stdout_line(&out);
     } else {
         for rep in reports {
-            println!("{}", render_martian_report_card(rep));
+            crate::output::write_stdout_line(&render_martian_report_card(rep));
         }
     }
     let non_completed: usize = reports.iter().map(|r| r.non_completed_prs).sum();
@@ -941,27 +938,27 @@ fn score_triage_reports(
     for (_name, report) in reports {
         let status = report.trial_status();
         if status.is_completed() {
-            completed += 1;
+            completed = completed.saturating_add(1);
         } else {
-            non_completed += 1;
+            non_completed = non_completed.saturating_add(1);
         }
         let findings = report.to_core_findings();
-        total_findings += findings.len();
+        total_findings = total_findings.saturating_add(findings.len());
         if findings.is_empty() {
-            clean_reports += 1;
+            clean_reports = clean_reports.saturating_add(1);
         }
         if report.blocking {
-            blocking_reports += 1;
+            blocking_reports = blocking_reports.saturating_add(1);
         }
 
         if args.clean_pr {
             let outcome = check_clean_pr(status, &findings);
             if outcome.passed {
-                checks_passed += 1;
+                checks_passed = checks_passed.saturating_add(1);
             } else {
-                checks_failed += 1;
+                checks_failed = checks_failed.saturating_add(1);
                 if !findings.is_empty() {
-                    clean_pr_false_alarms += 1;
+                    clean_pr_false_alarms = clean_pr_false_alarms.saturating_add(1);
                 }
             }
         }
@@ -969,9 +966,9 @@ fn score_triage_reports(
             let actual = report.derive_verdict();
             let outcome = check_verdict(status, expected.into(), actual);
             if outcome.passed {
-                checks_passed += 1;
+                checks_passed = checks_passed.saturating_add(1);
             } else {
-                checks_failed += 1;
+                checks_failed = checks_failed.saturating_add(1);
             }
         }
     }
@@ -1016,7 +1013,7 @@ fn score_triage_reports(
 fn emit_triage_batch_summary(summary: &TriageBatchSummary, args: &ScoreArgs) -> Result<(), String> {
     if args.json {
         let out = serde_json::to_string_pretty(summary).map_err(|e| e.to_string())?;
-        println!("{out}");
+        crate::output::write_stdout_line(&out);
         return Ok(());
     }
     let gate1_badge = if summary.checks_failed == 0 && summary.non_completed == 0 {
@@ -1052,7 +1049,7 @@ fn emit_triage_batch_summary(summary: &TriageBatchSummary, args: &ScoreArgs) -> 
             ),
         ));
     }
-    println!("{}", crate::output::render_card("Triage Score", &rows, &[]));
+    crate::output::write_stdout_line(&crate::output::render_card("Triage Score", &rows, &[]));
     Ok(())
 }
 
@@ -1091,7 +1088,7 @@ fn score_run_entries(
 
     if as_json {
         let out = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-        println!("{out}");
+        crate::output::write_stdout_line(&out);
     } else {
         let gate_badge = if summary.trial_status.is_completed() && summary.checks_failed == 0 {
             crate::output::render_badge_pass("PASS")
@@ -1116,7 +1113,7 @@ fn score_run_entries(
             ),
             ("Cost", format!("{}us", summary.cost_micros)),
         ];
-        println!("{}", crate::output::render_card("Run Score", &rows, &[]));
+        crate::output::write_stdout_line(&crate::output::render_card("Run Score", &rows, &[]));
     }
     if !summary.trial_status.is_completed() {
         return Err(format!(

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use eval_core::grade::TrialStatus;
 use eval_core::keys::{RunId, StepSeq};
-use eval_core::protocol::{LogStore, RunLog, RunPhase, replay};
+use eval_core::protocol::{LogStore as _, RunLog, RunPhase, replay};
 use eval_core::waterfall::{ForkMode, ForkSpec, Override, diff_runs, load_and_prepare_prefix};
 use eval_drivers::harbor::import_harbor_dir;
 use eval_drivers::store::FsLogStore;
@@ -152,7 +152,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         }
 
         let newline_pos = available.iter().position(|&b| b == b'\n');
-        let take_len = newline_pos.map_or(available.len(), |pos| pos + 1);
+        let take_len = newline_pos.map_or(available.len(), |pos| pos.saturating_add(1));
 
         if !exceeded {
             if buf.len().saturating_add(take_len) > max_bytes {
@@ -567,7 +567,7 @@ const fn ok_resp(id: Value, result: Value) -> JsonRpcResponse {
     }
 }
 
-fn error_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
+const fn error_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
     JsonRpcResponse {
         jsonrpc: JSONRPC_VERSION,
         id,

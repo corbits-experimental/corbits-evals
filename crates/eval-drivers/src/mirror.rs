@@ -225,11 +225,11 @@ pub fn neutralize_mentions(text: &str) -> (String, usize) {
                     p.is_ascii_alphanumeric() || matches!(p, b'.' | b'_' | b'-' | b'`')
                 });
             if !preceded_by_ident {
-                let start = i + 1;
+                let start = i.saturating_add(1);
                 let mut end = start;
                 while let Some(&ch) = bytes.get(end) {
                     if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_') {
-                        end += 1;
+                        end = end.saturating_add(1);
                     } else {
                         break;
                     }
@@ -249,7 +249,7 @@ pub fn neutralize_mentions(text: &str) -> (String, usize) {
         }
         if let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         } else {
             break;
         }
