@@ -2367,3 +2367,108 @@ fn cli_run_uses_reported_latency_ms_for_results_and_budget() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn cli_run_honors_per_case_trials_and_mixed_pass_k_math() -> TestResult {
+    let dir = TempDir::new()?;
+
+    let invalid_suite = dir.path().join("invalid-trials.json");
+    fs::write(
+        &invalid_suite,
+        serde_json::json!({
+            "name": "invalid-trials",
+            "cases": [{
+                "id": "zero-case",
+                "trials": 0,
+                "assertions": [{ "kind": "exit_code", "expected": 0 }]
+            }]
+        })
+        .to_string(),
+    )?;
+    let invalid_run = scrubbed_cmd()
+        .args([
+            "run",
+            invalid_suite.to_str().ok_or("bad invalid suite path")?,
+            "--cmd",
+            "true",
+        ])
+        .output()?;
+    assert!(!invalid_run.status.success());
+    assert!(String::from_utf8_lossy(&invalid_run.stderr).contains("trials=0"));
+
+    let suite_path = dir.path().join("mixed-trials.json");
+    fs::write(
+        &suite_path,
+        serde_json::json!({
+            "name": "mixed-trials",
+            "cases": [
+                { "id": "click-case", "assertions": [{ "kind": "exit_code", "expected": 0 }] },
+                { "id": "model-case", "trials": 3, "assertions": [{ "kind": "exit_code", "expected": 0 }] }
+            ]
+        })
+        .to_string(),
+    )?;
+    let out_path = dir.path().join("mixed-out.json");
+    let out_str = out_path.to_str().ok_or("bad out path")?;
+    let cmd = "if [ \"$CEVAL_CASE_ID\" = \"model-case\" ] && [ \"$CEVAL_TRIAL\" = \"3\" ]; then exit 1; fi";
+
+    let run_json = run_json_cli(&[
+        "run",
+        suite_path.to_str().ok_or("bad suite path")?,
+        "--trials",
+        "1",
+        "--cmd",
+        cmd,
+        "--allow-failures",
+        "--out",
+        out_str,
+        "--json",
+    ])?;
+
+    assert_eq!(
+        run_json.pointer("/aggregate/completed_trials"),
+        Some(&Value::from(4))
+    );
+    assert_eq!(
+        run_json.pointer("/cases/0/completed_trials"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        run_json.pointer("/cases/0/passed_trials"),
+        Some(&Value::from(1))
+    );
+    assert_eq!(
+        run_json.pointer("/cases/1/completed_trials"),
+        Some(&Value::from(3))
+    );
+    assert_eq!(
+        run_json.pointer("/cases/1/passed_trials"),
+        Some(&Value::from(2))
+    );
+
+    let assert_near = |val: &Value, ptr: &str, expected: f64| -> TestResult {
+        let actual = val.pointer(ptr).and_then(Value::as_f64).ok_or(ptr)?;
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{ptr}: got {actual}, expected {expected}"
+        );
+        Ok(())
+    };
+    assert_near(&run_json, "/cases/0/pass_at_k", 1.0)?;
+    assert_near(&run_json, "/cases/0/pass_pow_k", 1.0)?;
+    assert_near(&run_json, "/cases/1/pass_at_k", 1.0)?;
+    assert_near(&run_json, "/cases/1/pass_pow_k", 0.0)?;
+    assert_near(&run_json, "/aggregate/mean_pass_at_k", 1.0)?;
+    assert_near(&run_json, "/aggregate/mean_pass_pow_k", 0.5)?;
+
+    let bench_json = run_json_cli(&["bench", out_str, "--k", "3", "--json"])?;
+    assert_eq!(bench_json.get("completed_trials"), Some(&Value::from(4)));
+    assert_near(&bench_json, "/mean_pass_at_k", 1.0)?;
+    assert_near(&bench_json, "/mean_pass_pow_k", 0.5)?;
+    let se = bench_json
+        .pointer("/clustered_stats/standard_error")
+        .and_then(Value::as_f64)
+        .ok_or("missing clustered_stats.standard_error")?;
+    assert!(se.is_finite());
+    Ok(())
+}

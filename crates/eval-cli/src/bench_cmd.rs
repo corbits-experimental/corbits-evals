@@ -199,9 +199,10 @@ fn summarize_clusters(clusters: &[ClusterObservation], k: u32) -> Result<Cluster
             completed_clusters = completed_clusters.saturating_add(1);
         }
 
-        let (pk, ppk) = if comp >= k {
-            let a = pass_at_k(comp, pass, k).map_err(|e| e.to_string())?;
-            let b = pass_pow_k(comp, pass, k).map_err(|e| e.to_string())?;
+        let (pk, ppk) = if comp >= k || (comp > 0 && non_comp == 0) {
+            let k_eff = k.min(comp);
+            let a = pass_at_k(comp, pass, k_eff).map_err(|e| e.to_string())?;
+            let b = pass_pow_k(comp, pass, k_eff).map_err(|e| e.to_string())?;
             pass_at_k_sum += a;
             pass_pow_k_sum += b;
             pass_k_counted = pass_k_counted.saturating_add(1);

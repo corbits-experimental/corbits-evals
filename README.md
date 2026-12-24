@@ -39,6 +39,7 @@ Define cases in `suite.json` with `state_dir`, `input`, `tags`, and deterministi
       "id": "mobile-checkout-ui",
       "state_dir": "./fixtures/cart-seed",
       "input": "Complete checkout on a 390px viewport and save screenshot.png.",
+      "trials": 3,
       "tags": ["browser", "checkout"],
       "assertions": [
         { "kind": "exit_code", "expected": 0 },

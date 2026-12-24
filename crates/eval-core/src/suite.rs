@@ -185,6 +185,8 @@ pub struct SuiteCase {
     pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trials: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<CaseAssertion>,
 }
@@ -1174,6 +1176,7 @@ pub fn capture_step_as_case(
         state_dir: None,
         input: Some(input_text),
         tags: vec!["captured".to_owned()],
+        trials: None,
         assertions: Vec::new(),
     })
 }
@@ -1464,9 +1467,11 @@ fn summarize_single_case(
     acc.false_pos = acc.false_pos.saturating_add(false_alarms);
     acc.false_neg = acc.false_neg.saturating_add(misses);
 
-    let (pk, ppk) = if comp >= k {
-        let a = pass_at_k(comp, pass, k)?;
-        let b = pass_pow_k(comp, pass, k)?;
+    let case_trials_target = case.trials.unwrap_or(k).max(1);
+    let (pk, ppk) = if comp > 0 {
+        let k_eff = comp.min(case_trials_target);
+        let a = pass_at_k(comp, pass, k_eff)?;
+        let b = pass_pow_k(comp, pass, k_eff)?;
         acc.pass_at_k_sum += a;
         acc.pass_pow_k_sum += b;
         acc.pass_k_counted = acc.pass_k_counted.saturating_add(1);

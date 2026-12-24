@@ -139,7 +139,9 @@ struct SharedRunContext {
 pub(crate) async fn run(args: &RunArgs) -> Result<(), String> {
     validate_run_args(args)?;
     let has_tag_filter = args.tags.iter().any(|t| !t.trim().is_empty());
-    let manifest = filter_manifest_by_tags(load_suite_manifest(&args.suite)?, &args.tags)?;
+    let loaded_manifest = load_suite_manifest(&args.suite)?;
+    validate_case_trials(&loaded_manifest.cases)?;
+    let manifest = filter_manifest_by_tags(loaded_manifest, &args.tags)?;
     let played_case_ids: BTreeSet<&CaseId> = manifest.cases.iter().map(|c| &c.id).collect();
     let baseline_suite = load_baseline_suite(args.baseline.as_deref())?;
     let baseline_passed = baseline_suite.as_ref().map(|base| {
@@ -242,6 +244,18 @@ fn validate_ratio_flag(flag: &str, value: Option<f64>) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_case_trials(cases: &[SuiteCase]) -> Result<(), String> {
+    for case in cases {
+        if case.trials == Some(0) {
+            return Err(format!(
+                "case '{}' has invalid trials=0; must be >= 1",
+                case.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn filter_manifest_by_tags(
     mut manifest: SuiteManifest,
     raw_tags: &[String],
@@ -331,19 +345,20 @@ fn build_run_context(args: &RunArgs) -> Result<SharedRunContext, String> {
 
 async fn run_all_trials(
     cases: &[SuiteCase],
-    trials: u32,
+    default_trials: u32,
     concurrency: usize,
     ctx: Arc<SharedRunContext>,
 ) -> Result<(Vec<CaseTrialResult>, Vec<String>), String> {
     let sem = Arc::new(Semaphore::new(concurrency));
-    let mut handles = Vec::with_capacity(
-        cases
-            .len()
-            .saturating_mul(usize::try_from(trials).unwrap_or(1)),
-    );
+    let total_trials: usize = cases
+        .iter()
+        .map(|case| usize::try_from(case.trials.unwrap_or(default_trials)).unwrap_or(1))
+        .sum();
+    let mut handles = Vec::with_capacity(total_trials);
 
     for case in cases {
-        for trial in 1..=trials {
+        let case_trials = case.trials.unwrap_or(default_trials);
+        for trial in 1..=case_trials {
             let permit = Arc::clone(&sem)
                 .acquire_owned()
                 .await
@@ -1275,19 +1290,25 @@ fn print_suite_summary(result: &SuiteRunResult, warnings: &[String], strict: boo
 
 fn append_suite_optional_rows(rows: &mut Vec<(&'static str, String)>, result: &SuiteRunResult) {
     let agg = &result.aggregate;
-    if agg.trials_per_case > 1
-        && let (Some(pk), Some(ppk)) = (agg.mean_pass_at_k, agg.mean_pass_pow_k)
-    {
-        rows.push((
-            "Consistency",
+    let has_multi_trial =
+        agg.trials_per_case > 1 || result.cases.iter().any(|c| c.completed_trials > 1);
+    if has_multi_trial && let (Some(pk), Some(ppk)) = (agg.mean_pass_at_k, agg.mean_pass_pow_k) {
+        let uniform_k = result
+            .cases
+            .iter()
+            .all(|c| c.completed_trials == agg.trials_per_case);
+        let label = if uniform_k {
             format!(
                 "pass@{} {:.1}%  |  pass^{} {:.1}%",
                 agg.trials_per_case,
                 pk * 100.0,
                 agg.trials_per_case,
                 ppk * 100.0
-            ),
-        ));
+            )
+        } else {
+            format!("pass@k {:.1}%  |  pass^k {:.1}%", pk * 100.0, ppk * 100.0)
+        };
+        rows.push(("Consistency", label));
     }
     if let Some(reg) = &result.regression {
         rows.push((
@@ -1478,6 +1499,7 @@ mod tests {
             state_dir: None,
             input: None,
             tags: Vec::new(),
+            trials: None,
             assertions: Vec::new(),
         };
         let ctx = SharedRunContext {
